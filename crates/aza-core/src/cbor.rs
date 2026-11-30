@@ -1,4 +1,5 @@
-//! Deterministic CBOR (RFC 8949 section 4.2.1), section 3.
+//! Deterministic CBOR (RFC 8949 section 4.2.1), section 3, over aza's data model: integers,
+//! byte strings, text, arrays, maps, booleans and null. No tags, floats or other simple values.
 //!
 //! `encode` is proven to produce exactly `spec_encode`, and `decode` only returns a value whose
 //! `spec_encode` is exactly the input and which is `canonical`. Since `spec_encode` is a function,
@@ -8,6 +9,7 @@ use vstd::prelude::*;
 
 verus! {
 
+#[derive(PartialEq, Eq)]
 pub enum Value {
     Uint(u64),
     /// The integer `-1 - n`.
@@ -17,12 +19,16 @@ pub enum Value {
     Text(Vec<u8>),
     Array(Vec<Value>),
     Map(Vec<(Value, Value)>),
-    Tag(u64, Box<Value>),
-    /// Simple values: 20 false, 21 true, 22 null, 23 undefined.
-    Simple(u8),
-    Float16(u16),
-    Float32(u32),
-    Float64(u64),
+    Bool(bool),
+    Null,
+}
+
+/// The simple value (major type 7) a value of that type is: 20 false, 21 true, 22 null.
+pub open spec fn simple(v: Value) -> u64 {
+    match v {
+        Value::Bool(b) => if b { 21 } else { 20 },
+        _ => 22,
+    }
 }
 
 pub open spec fn be_bytes(x: u64, n: nat) -> Seq<u8>
@@ -60,11 +66,7 @@ pub open spec fn spec_encode(v: Value) -> Seq<u8>
         Value::Text(t) => spec_head(3, t.len() as u64) + t@,
         Value::Array(items) => spec_head(4, items.len() as u64) + spec_encode_items(v, items.len() as nat),
         Value::Map(entries) => spec_head(5, entries.len() as u64) + spec_encode_items(v, entries.len() as nat),
-        Value::Tag(t, b) => spec_head(6, t) + spec_encode(*b),
-        Value::Simple(s) => if s < 24 { seq![(0xe0 + s) as u8] } else { seq![0xf8u8, s] },
-        Value::Float16(x) => seq![0xf9u8] + be_bytes(x as u64, 2),
-        Value::Float32(x) => seq![0xfau8] + be_bytes(x as u64, 4),
-        Value::Float64(x) => seq![0xfbu8] + be_bytes(x, 8),
+        Value::Bool(_) | Value::Null => spec_head(7, simple(v)),
     }
 }
 
@@ -153,11 +155,6 @@ pub open spec fn canonical(v: Value) -> bool
         Value::Text(t) => spec_utf8(t@),
         Value::Array(items) => canonical_items(v, items.len() as nat),
         Value::Map(entries) => canonical_items(v, entries.len() as nat),
-        Value::Tag(_, b) => canonical(*b),
-        Value::Simple(s) => s < 24 || s >= 32,
-        Value::Float16(x) => crate::float::spec_float_shortest(2, x as u64),
-        Value::Float32(x) => crate::float::spec_float_shortest(4, x as u64),
-        Value::Float64(x) => crate::float::spec_float_shortest(8, x),
         _ => true,
     }
 }
@@ -272,30 +269,8 @@ pub fn encode_into(v: &Value, out: &mut Vec<u8>)
             }
             assert(out@ == old(out)@ + spec_encode(*v));
         },
-        Value::Tag(t, b) => {
-            push_head(out, 6, *t);
-            encode_into(b, out);
-        },
-        Value::Simple(s) => {
-            if *s < 24 {
-                out.push(0xe0 + *s);
-            } else {
-                out.push(0xf8);
-                out.push(*s);
-            }
-        },
-        Value::Float16(x) => {
-            out.push(0xf9);
-            push_be(out, *x as u64, 2);
-        },
-        Value::Float32(x) => {
-            out.push(0xfa);
-            push_be(out, *x as u64, 4);
-        },
-        Value::Float64(x) => {
-            out.push(0xfb);
-            push_be(out, *x, 8);
-        },
+        Value::Bool(b) => push_head(out, 7, if *b { 21 } else { 20 }),
+        Value::Null => push_head(out, 7, 22),
     }
 }
 
@@ -417,13 +392,6 @@ pub fn utf8_ok(b: &[u8]) -> (r: bool)
     true
 }
 
-pub fn float_shortest(width: u8, bits: u64) -> (r: bool)
-    ensures
-        r == crate::float::spec_float_shortest(width, bits),
-{
-    crate::float::shortest(width, bits)
-}
-
 pub fn is_canonical(v: &Value) -> (r: bool)
     ensures
         r == canonical(*v),
@@ -472,11 +440,6 @@ pub fn is_canonical(v: &Value) -> (r: bool)
             }
             true
         },
-        Value::Tag(_, b) => is_canonical(b),
-        Value::Simple(s) => *s < 24 || *s >= 32,
-        Value::Float16(x) => float_shortest(2, *x as u64),
-        Value::Float32(x) => float_shortest(4, *x as u64),
-        Value::Float64(x) => float_shortest(8, *x),
         _ => true,
     }
 }
@@ -703,7 +666,6 @@ pub open spec fn height(v: Value) -> nat
     match v {
         Value::Array(items) => 1 + height_items(v, items.len() as nat),
         Value::Map(entries) => 1 + height_items(v, entries.len() as nat),
-        Value::Tag(_, b) => 1 + height(*b),
         _ => 1,
     }
 }
@@ -865,51 +827,6 @@ proof fn lemma_read_spec_head(b: Seq<u8>, pos: int, major: u8, arg: u64)
     }
 }
 
-/// A float or simple value reads back as major type 7 with its bits, or its number, as argument.
-proof fn lemma_read_major7(b: Seq<u8>, pos: int, v: Value)
-    requires
-        v is Simple || v is Float16 || v is Float32 || v is Float64,
-        starts_with(b, pos, spec_encode(v)),
-    ensures
-        spec_read_head(b, pos) matches Some((major, arg, end)) && major == 7 && end == pos + spec_encode(v).len()
-            && match v {
-                Value::Simple(s) => (if s < 24 { b[pos] % 32 == s } else { b[pos] % 32 == 24 }) && arg == s as u64,
-                Value::Float16(x) => b[pos] % 32 == 25 && arg == x as u64,
-                Value::Float32(x) => b[pos] % 32 == 26 && arg == x as u64,
-                Value::Float64(x) => b[pos] % 32 == 27 && arg == x,
-                _ => false,
-            },
-{
-    let e = spec_encode(v);
-    assert(b[pos] == e[0]);
-    reveal_with_fuel(pow256, 9);
-    match v {
-        Value::Simple(s) => {
-            if s >= 24 {
-                lemma_be_roundtrip(s as u64, 1);
-                assert(b.subrange(pos + 1, pos + 2) =~= seq![s]);
-                assert(be_bytes(s as u64, 1) =~= seq![s]);
-            }
-        },
-        Value::Float16(x) => {
-            lemma_be_roundtrip(x as u64, 2);
-            assert(b.subrange(pos + 1, pos + 3) =~= e.subrange(1, 3));
-            assert(e.subrange(1, 3) =~= be_bytes(x as u64, 2));
-        },
-        Value::Float32(x) => {
-            lemma_be_roundtrip(x as u64, 4);
-            assert(b.subrange(pos + 1, pos + 5) =~= e.subrange(1, 5));
-            assert(e.subrange(1, 5) =~= be_bytes(x as u64, 4));
-        },
-        Value::Float64(x) => {
-            lemma_be_roundtrip(x, 8);
-            assert(b.subrange(pos + 1, pos + 9) =~= e.subrange(1, 9));
-            assert(e.subrange(1, 9) =~= be_bytes(x, 8));
-        },
-        _ => {},
-    }
-}
-
 /// `parse` at `pos` and `depth` is aimed at `t`: `t`'s encoding is at `pos` and fits the depth.
 pub open spec fn aimed(b: Seq<u8>, pos: int, depth: nat, t: Option<Value>) -> bool {
     t matches Some(v) && depth + height(v) <= MAX_DEPTH && starts_with(b, pos, spec_encode(v))
@@ -957,11 +874,7 @@ fn parse(b: &[u8], pos: usize, depth: usize, Ghost(target): Ghost<Option<Value>>
                     lemma_starts_split(b@, pos as int, spec_head(5, entries.len() as u64), spec_encode_items(t, entries.len() as nat));
                     lemma_read_spec_head(b@, pos as int, 5, entries.len() as u64);
                 },
-                Value::Tag(tag, inner) => {
-                    lemma_starts_split(b@, pos as int, spec_head(6, tag), spec_encode(*inner));
-                    lemma_read_spec_head(b@, pos as int, 6, tag);
-                },
-                _ => lemma_read_major7(b@, pos as int, t),
+                _ => lemma_read_spec_head(b@, pos as int, 7, simple(t)),
             }
         }
     }
@@ -1127,25 +1040,15 @@ fn parse(b: &[u8], pos: usize, depth: usize, Ghost(target): Ghost<Option<Value>>
             i = i + 1;
         }
         Some((Value::Map(entries), p))
-    } else if major == 6 {
-        let ghost child = if aim { Some(*t->Tag_1) } else { None };
-        match parse(b, p, depth + 1, Ghost(child)) {
-            Some((inner, end)) => Some((Value::Tag(arg, Box::new(inner)), end)),
-            None => None,
-        }
+    } else if major == 7 && arg == 20 {
+        Some((Value::Bool(false), p))
+    } else if major == 7 && arg == 21 {
+        Some((Value::Bool(true), p))
+    } else if major == 7 && arg == 22 {
+        Some((Value::Null, p))
     } else {
-        let info = b[pos] % 32;
-        if info < 24 {
-            Some((Value::Simple(info), p))
-        } else if info == 24 {
-            Some((Value::Simple(arg as u8), p))
-        } else if info == 25 {
-            Some((Value::Float16(arg as u16), p))
-        } else if info == 26 {
-            Some((Value::Float32(arg as u32), p))
-        } else {
-            Some((Value::Float64(arg), p))
-        }
+        // Tags, floats, undefined and other simple values aren't in the data model (section 3).
+        None
     }
 }
 

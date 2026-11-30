@@ -2,6 +2,7 @@
 //! that decides whether bytes are acceptable goes through `cbor::decode`.
 use crate::cbor::{self, Value};
 
+// Outside `verus!`: Verus rejects a derived `Clone` on a recursive type.
 impl Clone for Value {
     fn clone(&self) -> Self {
         match self {
@@ -11,33 +12,11 @@ impl Clone for Value {
             Value::Text(t) => Value::Text(t.clone()),
             Value::Array(a) => Value::Array(a.clone()),
             Value::Map(m) => Value::Map(m.clone()),
-            Value::Tag(t, b) => Value::Tag(*t, b.clone()),
-            Value::Simple(s) => Value::Simple(*s),
-            Value::Float16(x) => Value::Float16(*x),
-            Value::Float32(x) => Value::Float32(*x),
-            Value::Float64(x) => Value::Float64(*x),
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Null => Value::Null,
         }
     }
 }
-
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Value::Uint(a), Value::Uint(b)) | (Value::Nint(a), Value::Nint(b)) => a == b,
-            (Value::Bytes(a), Value::Bytes(b)) | (Value::Text(a), Value::Text(b)) => a == b,
-            (Value::Array(a), Value::Array(b)) => a == b,
-            (Value::Map(a), Value::Map(b)) => a == b,
-            (Value::Tag(t, a), Value::Tag(u, b)) => t == u && a == b,
-            (Value::Simple(a), Value::Simple(b)) => a == b,
-            (Value::Float16(a), Value::Float16(b)) => a == b,
-            (Value::Float32(a), Value::Float32(b)) => a == b,
-            (Value::Float64(a), Value::Float64(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for Value {}
 
 impl std::fmt::Debug for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,14 +28,8 @@ impl std::fmt::Debug for Value {
             Value::Text(t) => write!(f, "{:?}", String::from_utf8_lossy(t)),
             Value::Array(a) => f.debug_list().entries(a).finish(),
             Value::Map(m) => f.debug_map().entries(m.iter().map(|(k, v)| (k, v))).finish(),
-            Value::Tag(t, b) => write!(f, "{t}({b:?})"),
-            Value::Simple(20) => write!(f, "false"),
-            Value::Simple(21) => write!(f, "true"),
-            Value::Simple(22) => write!(f, "null"),
-            Value::Simple(s) => write!(f, "simple({s})"),
-            Value::Float16(x) => write!(f, "f16({x:#x})"),
-            Value::Float32(x) => write!(f, "{}", f32::from_bits(*x)),
-            Value::Float64(x) => write!(f, "{}", f64::from_bits(*x)),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Null => write!(f, "null"),
         }
     }
 }
@@ -90,7 +63,7 @@ impl From<u64> for Value {
 
 impl From<bool> for Value {
     fn from(b: bool) -> Self {
-        Value::Simple(if b { 21 } else { 20 })
+        Value::Bool(b)
     }
 }
 
@@ -133,13 +106,12 @@ impl Value {
                 Value::Map(in_order(entries))
             }
             Value::Array(items) => Value::Array(items.into_iter().map(Value::sorted).collect()),
-            Value::Tag(t, b) => Value::Tag(t, Box::new(b.sorted())),
             v => v,
         }
     }
 
     pub fn null() -> Value {
-        Value::Simple(22)
+        Value::Null
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -223,8 +195,7 @@ impl Value {
 
     pub fn as_bool(&self) -> Option<bool> {
         match self {
-            Value::Simple(20) => Some(false),
-            Value::Simple(21) => Some(true),
+            Value::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -244,6 +215,6 @@ impl Value {
     }
 
     pub fn is_null(&self) -> bool {
-        matches!(self, Value::Simple(22))
+        matches!(self, Value::Null)
     }
 }

@@ -444,7 +444,7 @@ pub fn dag(cs: &Vec<Change>, anc: &Vec<Bits>) -> (d: Vec<bool>)
             }
         }
         proof {
-            assert forall|j: int| #[trigger] ancestor(cs@, i as int, j) implies (ok ==> !ancestor(cs@, j, j)) by {
+            assert forall|j: int| #[trigger] ancestor(cs@, i as int, j) && ok implies !ancestor(cs@, j, j) by {
                 lemma_ancestor_in_range(cs@, i as int, j);
                 assert(anc[i as int].has(j as nat));
                 assert((j as nat) < from);

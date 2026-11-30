@@ -40,7 +40,6 @@ pub mod cbor;
 pub mod dag;
 pub mod ed25519;
 pub mod endorse;
-pub mod float;
 pub mod heads;
 pub mod log;
 pub mod merkle;
