@@ -118,9 +118,9 @@ async fn scopes_decide_what_clients_may_do() {
     // A signed-out device can't make requests either.
     let pairing = Pairing::start(&node, "B").await.unwrap();
     // The new device asks until another device has approved it.
-    assert!(matches!(pairing.finish().await, Err(Error::NotFound(_))));
+    assert!(matches!(pairing.finish(&aza_tests::FakeDns::default()).await, Err(Error::NotFound(_))));
     let b = app.approve_pairing(&pairing.qr).await.unwrap();
-    let mut b_app = pairing.finish().await.unwrap().confirm();
+    let mut b_app = pairing.finish(&aza_tests::FakeDns::default()).await.unwrap().confirm();
     app.sign_out(&b, Endorse::None).await.unwrap();
     assert!(b_app.approvals().await.is_err());
 }
@@ -214,7 +214,7 @@ async fn profiles_follow_the_version_rule_and_current_devices() {
     // A stolen device's huge version disappears once it is signed out.
     let pairing = Pairing::start(&node, "B").await.unwrap();
     let b_id = a.approve_pairing(&pairing.qr).await.unwrap();
-    let mut b = pairing.finish().await.unwrap().confirm();
+    let mut b = pairing.finish(&aza_tests::FakeDns::default()).await.unwrap().confirm();
     b.update_profile(|f| f.with("name", "thief".into())).await.unwrap();
     let huge = aza::profile::Profile::sign(
         a.identity,
@@ -377,7 +377,7 @@ async fn pairing_keeps_only_the_first_reply_and_checks_the_keys() {
     assert!(a.approve_pairing(&tampered).await.is_err());
     a.approve_pairing(&pairing.qr).await.unwrap();
     assert!(NodeClient::put_pairing_reply(&url, b"second reply").await.is_err());
-    let b = pairing.finish().await.unwrap();
+    let b = pairing.finish(&aza_tests::FakeDns::default()).await.unwrap();
     assert_eq!(b.identity, a.identity);
 }
 
@@ -421,7 +421,7 @@ async fn a_device_signs_itself_out_and_the_others_take_over() {
     // The Mac joins through the iPhone, so its envelope of the data secret is the iPhone's.
     let pairing = Pairing::start(&node, "Mac").await.unwrap();
     phone.approve_pairing(&pairing.qr).await.unwrap();
-    let mut mac = pairing.finish().await.unwrap().confirm();
+    let mut mac = pairing.finish(&aza_tests::FakeDns::default()).await.unwrap().confirm();
     mac.upkeep().await.unwrap();
     let mut plarza = client(&mut phone, "plarza.com", &[SIGN_IN, PUBLISH]).await;
     plarza.publish("posts/a", Some(Value::from("hello"))).await.unwrap();
@@ -534,4 +534,109 @@ async fn readers_keep_a_version_per_app_and_name() {
     let mut apps: Vec<&str> = current.iter().map(|r| r.app.as_str()).collect();
     apps.sort();
     assert_eq!(apps, ["other.example", "plarza.com"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_node_still_signs_devices_out_and_frees_what_is_deleted() {
+    let node = aza_tests::node_with(|c| c.max_total = Some(2_000_000)).await;
+    let mut a = AzaApp::create(&node, "A", 6).await.unwrap();
+    let pairing = Pairing::start(&node, "B").await.unwrap();
+    let b = a.approve_pairing(&pairing.qr).await.unwrap();
+    let signer = Signer { identity: a.identity, by: a.device().id, key: a.device().key.clone() };
+    let mut blobs = Vec::new();
+    loop {
+        let image = [vec![0x89, b'P', b'N', b'G', blobs.len() as u8], vec![1; 200_000]].concat();
+        match a.node().put_blob(&a.identity, &image, &signer).await {
+            Ok(hash) => blobs.push(hash),
+            Err(e) => break assert_eq!(status(e), 413),
+        }
+    }
+    // A stolen phone can still be signed out; only the envelopes written after it wait for room.
+    let _ = a.sign_out(&b, Endorse::None).await;
+    assert!(!a.refresh().await.unwrap().is_current(&b));
+    // Space deleted rows leave behind counts as free again.
+    for hash in &blobs {
+        a.node().delete_blob(&a.identity, hash, &signer).await.unwrap();
+    }
+    a.set_name("room again").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_cannot_fill_an_inbox() {
+    let node = aza_tests::node_with(|c| c.inbox_quota = 350_000).await;
+    let a = AzaApp::create(&node, "A", 6).await.unwrap();
+    let nc = NodeClient::new(&node).unwrap();
+    let to = a.device().id;
+    let huge = InboxItem { to, sealed: vec![0; aza_node::MAX_INBOX_ITEM + 1] };
+    assert_eq!(status(nc.post_inbox(&a.identity, Inbox::Requests, &huge).await.unwrap_err()), 413);
+    let item = |i: u8| InboxItem { to, sealed: vec![i; 100_000] };
+    for i in 0..3 {
+        nc.post_inbox(&a.identity, Inbox::Requests, &item(i)).await.unwrap();
+    }
+    assert_eq!(status(nc.post_inbox(&a.identity, Inbox::Requests, &item(3)).await.unwrap_err()), 413);
+    // Its holder deletes what it handled, and there is room again.
+    let signer = Signer { identity: a.identity, by: to, key: a.device().key.clone() };
+    a.node().delete_inbox(&a.identity, Inbox::Requests, &to, &item(0).hash(), &signer).await.unwrap();
+    nc.post_inbox(&a.identity, Inbox::Requests, &item(3)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_writes_of_one_version_store_exactly_one() {
+    let node = aza_tests::node().await;
+    let mut app = AzaApp::create(&node, "A", 6).await.unwrap();
+    let c = client(&mut app, "notes.example", &[READ, WRITE]).await;
+    let (id, secret) = (app.identity, app.log().current_secret());
+    let signer = c.signer().unwrap();
+    let writes = (0..16u8).map(|i| {
+        let (nc, signer) = (app.node().clone(), signer.clone());
+        let item = aza::data::SyncItem::seal(id, "notes.example", "n", 1, secret, &[0; 32], &[i]);
+        tokio::spawn(async move { nc.put_sync(&item, &signer).await })
+    });
+    let mut stored = 0;
+    for w in writes.collect::<Vec<_>>() {
+        match w.await.unwrap() {
+            Ok(()) => stored += 1,
+            Err(e) => assert_eq!(status(e), 409),
+        }
+    }
+    assert_eq!(stored, 1, "every other writer is told to read and merge");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joining_device_shows_a_handle_only_once_its_dns_record_names_the_identity() {
+    let node = aza_tests::node().await;
+    let mut a = AzaApp::create(&node, "A", 6).await.unwrap();
+    a.set_handle(Some("sidny.me")).await.unwrap();
+    let pairing = Pairing::start(&node, "B").await.unwrap();
+    a.approve_pairing(&pairing.qr).await.unwrap();
+    let dns = aza_tests::FakeDns::default();
+    assert_eq!(pairing.finish(&dns).await.unwrap().handle, None);
+    dns.set("_aza.sidny.me", &aza::handle::txt_record(&a.identity, &node));
+    assert_eq!(pairing.finish(&dns).await.unwrap().handle.as_deref(), Some("sidny.me"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_files_cannot_ask_for_unbounded_argon2id() {
+    let a = AzaApp::create(&aza_tests::node().await, "A", 6).await.unwrap();
+    let file = Value::from_bytes(&a.backup_device("pw").unwrap()).unwrap();
+    let settings = file.get("argon2id").unwrap().with("memory", u64::from(u32::MAX).into());
+    let crafted = file.with("argon2id", settings).to_bytes();
+    assert!(matches!(aza::backup::open(&crafted, "pw"), Err(Error::Malformed(_))));
+}
+
+#[test]
+fn the_data_model_has_no_floats_tags_or_undefined() {
+    for (bytes, ok) in [
+        (&[0xf4][..], true),
+        (&[0xf5], true),
+        (&[0xf6], true),
+        (&[0xf7], false),
+        (&[0xf9, 0x3c, 0x00], false),
+        (&[0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0], false),
+        (&[0xc1, 0x00], false),
+        (&[0xf8, 0x20], false),
+        (&[0x81, 0xf9, 0x00, 0x00], false),
+    ] {
+        assert_eq!(Value::from_bytes(bytes).is_some(), ok, "{bytes:02x?}");
+    }
 }

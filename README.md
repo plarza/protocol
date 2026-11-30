@@ -517,7 +517,9 @@ cargo test                                                     # every end-to-en
 cargo run -p aza-node -- --url https://node.example --listen 0.0.0.0:8080 --db aza-node.db
 ```
 
-`aza-node` also takes `--min-work <bits>` (the admission price), `--quota <bytes>` (storage per identity, never counting the change log) and `--max-total <bytes>` (the most the whole database may take; past it the node refuses anything that stores more, from anyone, and keeps serving reads). A public node needs `--max-total`: identities are cheap to make, so without it strangers can fill the disk.
+`aza-node` also takes `--min-work <bits>` (the admission price), `--quota <bytes>` (storage per identity, never counting the change log or inbox items) and `--max-total <bytes>` (the most the whole database may take, not counting free pages; past it the node refuses anything that stores more, from anyone, except changes to logs it already holds, so a stolen device can always be signed out, and keeps serving reads and deletes). A public node needs `--max-total`: identities are cheap to make, so without it strangers can fill the disk.
+
+`scripts/verify.sh` checks a commit exactly as it ships: Verus, `cargo fmt`, `clippy -D warnings` and every test, in a clean checkout of it. Pushes to `main` deploy the node, so turn on the hook that runs it before every push (`git config core.hooksPath .githooks`); CI runs the same checks again before anything is built for production.
 
 ### What Verus proves
 
