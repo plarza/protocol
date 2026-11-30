@@ -20,12 +20,17 @@ pub mod message;
 pub mod node;
 pub mod profile;
 pub mod record;
+#[cfg(feature = "client")]
 pub mod saved;
 pub mod work;
 
 pub use error::{Error, Result};
 
+#[cfg(feature = "client")]
 pub mod app;
+#[cfg(feature = "client")]
 pub mod aza_app;
+#[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "client")]
 pub mod provider;

@@ -92,6 +92,7 @@ pub struct Pairing {
 pub struct Joined {
     pub identity: Hash,
     pub name: Option<String>,
+    /// The log's handle, only if its DNS record names this identity (section 6).
     pub handle: Option<String>,
     app: AzaApp,
 }
@@ -116,7 +117,7 @@ impl Pairing {
 
     /// Takes the approving device's reply, then checks the log and returns what to confirm.
     /// `NotFound` until another device has approved; ask again.
-    pub async fn finish(&self) -> Result<Joined> {
+    pub async fn finish(&self, resolver: &impl crate::handle::Resolver) -> Result<Joined> {
         let sealed = NodeClient::get_pairing_reply(&self.url).await?.ok_or(Error::NotFound("pairing reply".into()))?;
         let plain = self.enc.open(&sealed).ok_or(Error::Malformed("pairing reply"))?;
         let reply = PairingReply::from_value(&Value::from_bytes(&plain).ok_or(Error::Malformed("pairing reply"))?)?;
@@ -130,7 +131,10 @@ impl Pairing {
         let mut app = AzaApp::with(reply.identity, node, keys, log)?;
         app.hold_secrets().await?;
         let name = app.profile().await?.and_then(|p| p.name().map(str::to_string));
-        let handle = app.log.handle();
+        let handle = match app.log.handle() {
+            Some(h) if crate::handle::verify(resolver, &h, &reply.identity).await => Some(h),
+            _ => None,
+        };
         Ok(Joined { identity: reply.identity, name, handle, app })
     }
 }
@@ -196,27 +200,25 @@ impl AzaApp {
         let master_enc = EncKey::generate();
         let next = SigningKey::generate();
         let secret: Hash = crypto::random();
-        let mut counter: u64 = 0;
         let target = min_work.max(MIN_WORK);
-        let genesis = loop {
-            let unsigned = Unsigned {
-                identity: None,
-                prev: Vec::new(),
-                time: now(),
-                by: None,
-                body: Body::Genesis {
-                    key: master_key.public().to_vec(),
-                    enc: master_enc.public().to_vec(),
-                    next: next.fingerprint(),
-                    counter,
-                    check: secret_check(&secret),
-                },
-            };
-            if work(&unsigned.signing_bytes()) >= target {
-                break unsigned.sign(&master_key);
-            }
-            counter += 1;
-        };
+        let (key, enc, next_fp, check) =
+            (master_key.public().to_vec(), master_enc.public().to_vec(), next.fingerprint(), secret_check(&secret));
+        // Each try runs Argon2id over 64 MiB: off the async executor.
+        let genesis = tokio::task::spawn_blocking(move || {
+            (0u64..)
+                .map(|counter| Unsigned {
+                    identity: None,
+                    prev: Vec::new(),
+                    time: now(),
+                    by: None,
+                    body: Body::Genesis { key: key.clone(), enc: enc.clone(), next: next_fp, counter, check },
+                })
+                .find(|u| work(&u.signing_bytes()) >= target)
+                .expect("some counter has enough work")
+        })
+        .await
+        .expect("proof of work doesn't panic")
+        .sign(&master_key);
         let id = genesis.hash();
         let master = Keys { id, key: master_key, enc: master_enc };
         let mut changes = vec![genesis.clone()];
@@ -1023,7 +1025,7 @@ impl AzaApp {
         if parsed.scheme() != "https" || !parsed.path().starts_with("/.well-known/aza/request/") {
             return Err(Error::Refused("request URL isn't an app's well-known request".into()));
         }
-        let bytes = reqwest::get(&url).await?.error_for_status()?.bytes().await?;
+        let bytes = crate::node::http().get(&url).send().await?.error_for_status()?.bytes().await?;
         if sha256(&bytes) != hash {
             return Err(Error::Refused("request doesn't match the QR code".into()));
         }
@@ -1039,7 +1041,7 @@ impl AzaApp {
     pub async fn approve_qr(&mut self, qr: &str) -> Result<Certificate> {
         let request = Self::qr_request(qr).await?;
         let cert = self.approve(&request).await?;
-        reqwest::Client::new()
+        crate::node::http()
             .post(&request.return_url)
             .header("content-type", "application/cbor")
             .body(cert.to_bytes())

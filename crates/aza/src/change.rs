@@ -300,7 +300,23 @@ impl Change {
         }
     }
 
+    /// Whether the signature is valid for `key`. Valid signatures are remembered by a hash of
+    /// the change, key and signature, so reading a log again doesn't check each one again.
     pub fn verify_with(&self, key: &[u8]) -> bool {
-        crypto::verify(key, &self.signing_bytes(), &self.sig)
+        static VALID: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Hash>>> =
+            std::sync::LazyLock::new(Default::default);
+        let id = sha256(&[self.hash.as_slice(), &sha256(key), &sha256(&self.sig)].concat());
+        if VALID.lock().unwrap().contains(&id) {
+            return true;
+        }
+        let valid = crypto::verify(key, &self.signing_bytes(), &self.sig);
+        if valid {
+            let mut known = VALID.lock().unwrap();
+            if known.len() >= 100_000 {
+                known.clear();
+            }
+            known.insert(id);
+        }
+        valid
     }
 }

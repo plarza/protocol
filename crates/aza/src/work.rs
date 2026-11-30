@@ -21,6 +21,10 @@ pub fn cached_work(identity: &Hash, genesis_without_sig: &[u8]) -> u32 {
         return *w;
     }
     let w = work(genesis_without_sig);
-    cache.lock().unwrap().insert(*identity, w);
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= 100_000 {
+        cache.clear();
+    }
+    cache.insert(*identity, w);
     w
 }

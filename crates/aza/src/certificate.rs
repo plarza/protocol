@@ -319,12 +319,12 @@ impl Request {
 
 /// What the QR code holds for the other-machine path: the request's URL and hash.
 pub fn qr_payload(request_url: &str, request_hash: &Hash) -> String {
-    format!("{request_url}#{}", hex::encode(request_hash))
+    format!("{request_url}#{}", crate::node::hex(request_hash))
 }
 
 pub fn parse_qr_payload(s: &str) -> Result<(String, Hash)> {
     let (url, h) = s.rsplit_once('#').ok_or(Error::Malformed("QR code"))?;
-    let h: Hash = hex::decode(h).ok().and_then(|b| b.try_into().ok()).ok_or(Error::Malformed("QR code"))?;
+    let h = crate::node::parse_hex32(h).ok_or(Error::Malformed("QR code"))?;
     Ok((url.to_string(), h))
 }
 

@@ -8,7 +8,7 @@ use crate::data::{Envelope, SyncItem};
 use crate::error::{Error, Result};
 use crate::message::{InboxItem, KeyPackage};
 use crate::profile::Profile;
-use crate::record::{InclusionProof, Record};
+use crate::record::Record;
 
 pub const API: &str = "/aza/v1/";
 
@@ -48,9 +48,9 @@ pub fn decode_name(segment: &str) -> Option<String> {
     String::from_utf8(aza_core::names::decode_name(segment.as_bytes())?).ok()
 }
 
-/// A hash as lowercase hex.
-pub fn hex32(h: &Hash) -> String {
-    String::from_utf8(aza_core::names::encode_hex(h)).expect("hex is ASCII")
+/// Bytes as lowercase hex, as hashes are written in paths.
+pub fn hex(b: &[u8]) -> String {
+    String::from_utf8(aza_core::names::encode_hex(b)).expect("hex is ASCII")
 }
 
 /// The hash whose lowercase hex is `s` (verified in `aza_core::names`).
@@ -164,7 +164,7 @@ pub enum Inbox {
 impl Inbox {
     pub fn segment(&self) -> String {
         match self {
-            Inbox::Tag(t) => hex32(t),
+            Inbox::Tag(t) => hex(t),
             Inbox::Requests => "requests".into(),
         }
     }
@@ -307,6 +307,7 @@ impl Export {
 }
 
 /// A page of items stored or changed since a counter, and the node's new counter.
+#[cfg(feature = "client")]
 #[derive(Clone, Debug)]
 pub struct Page<T> {
     pub items: Vec<T>,
@@ -387,20 +388,34 @@ pub fn error_body(message: &str) -> Vec<u8> {
     Value::map([("error", message.into())]).to_bytes()
 }
 
+/// The process's one HTTP client, so connections are reused; every request has a time limit.
+#[cfg(feature = "client")]
+pub(crate) fn http() -> &'static reqwest::Client {
+    static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("the TLS backend loads")
+    });
+    &HTTP
+}
+
 /// An HTTP client for one node.
+#[cfg(feature = "client")]
 #[derive(Clone, Debug)]
 pub struct NodeClient {
     pub url: String,
     host: String,
-    http: reqwest::Client,
 }
 
+#[cfg(feature = "client")]
 impl NodeClient {
     pub fn new(url: &str) -> Result<NodeClient> {
         if !is_node_url(url) {
             return Err(Error::Malformed("node URL"));
         }
-        Ok(NodeClient { url: url.to_string(), host: host_of(url)?, http: reqwest::Client::new() })
+        Ok(NodeClient { url: url.to_string(), host: host_of(url)? })
     }
 
     async fn call(
@@ -412,7 +427,7 @@ impl NodeClient {
     ) -> Result<Option<Value>> {
         let full = format!("{API}{path}");
         let body = body.map(|b| b.to_bytes()).unwrap_or_default();
-        let mut req = self.http.request(method.clone(), format!("{}{full}", self.url));
+        let mut req = http().request(method.clone(), format!("{}{full}", self.url));
         if !body.is_empty() {
             req = req.header("content-type", "application/cbor").body(body.clone());
         }
@@ -475,38 +490,37 @@ impl NodeClient {
     // Change logs.
 
     pub async fn get_log(&self, identity: &Hash) -> Result<Vec<Change>> {
-        Self::list(self.get(format!("log/{}", hex32(identity)), None).await?, |c| Change::from_value(c.clone()))
+        Self::list(self.get(format!("log/{}", hex(identity)), None).await?, |c| Change::from_value(c.clone()))
     }
 
     pub async fn post_log(&self, identity: &Hash, changes: &[Change]) -> Result<()> {
         let body = Value::Array(changes.iter().map(|c| c.to_value().clone()).collect());
-        self.send(reqwest::Method::POST, format!("log/{}", hex32(identity)), body, None).await?;
+        self.send(reqwest::Method::POST, format!("log/{}", hex(identity)), body, None).await?;
         Ok(())
     }
 
     pub async fn get_export(&self, identity: &Hash, signer: &Signer) -> Result<Export> {
         let v = self
-            .get(format!("export/{}", hex32(identity)), Some(signer))
+            .get(format!("export/{}", hex(identity)), Some(signer))
             .await?
             .ok_or(Error::NotFound("export".into()))?;
         Export::from_value(&v)
     }
 
     pub async fn post_import(&self, identity: &Hash, export: &Export, signer: &Signer) -> Result<()> {
-        self.send(reqwest::Method::POST, format!("import/{}", hex32(identity)), export.to_value(), Some(signer))
-            .await?;
+        self.send(reqwest::Method::POST, format!("import/{}", hex(identity)), export.to_value(), Some(signer)).await?;
         Ok(())
     }
 
     // Sync data.
 
     pub async fn get_sync(&self, identity: &Hash, app: &str, since: u64, signer: &Signer) -> Result<Page<SyncItem>> {
-        let v = self.get(format!("sync/{}/{}?since={since}", hex32(identity), app), Some(signer)).await?;
+        let v = self.get(format!("sync/{}/{}?since={since}", hex(identity), app), Some(signer)).await?;
         Self::page(v, SyncItem::from_value)
     }
 
     pub async fn put_sync(&self, item: &SyncItem, signer: &Signer) -> Result<()> {
-        let path = format!("sync/{}/{}/{}", hex32(&item.identity), item.app, encode_name(&item.name));
+        let path = format!("sync/{}/{}/{}", hex(&item.identity), item.app, encode_name(&item.name));
         self.send(reqwest::Method::PUT, path, item.to_value(), Some(signer)).await?;
         Ok(())
     }
@@ -516,7 +530,7 @@ impl NodeClient {
     pub async fn post_certificate(&self, cert: &Certificate, signer: &Signer) -> Result<()> {
         self.send(
             reqwest::Method::POST,
-            format!("certificates/{}", hex32(&cert.identity)),
+            format!("certificates/{}", hex(&cert.identity)),
             cert.to_value().clone(),
             Some(signer),
         )
@@ -525,33 +539,38 @@ impl NodeClient {
     }
 
     pub async fn get_envelopes(&self, identity: &Hash, holder: &Hash, signer: &Signer) -> Result<Vec<Envelope>> {
-        let v = self.get(format!("envelopes/{}/{}", hex32(identity), hex32(holder)), Some(signer)).await?;
+        let v = self.get(format!("envelopes/{}/{}", hex(identity), hex(holder)), Some(signer)).await?;
         Self::list(v, |e| Envelope::from_value(e.clone()))
     }
 
     pub async fn post_envelopes(&self, identity: &Hash, envelopes: &[Envelope], signer: &Signer) -> Result<()> {
         let body = Value::Array(envelopes.iter().map(|e| e.to_value().clone()).collect());
-        self.send(reqwest::Method::POST, format!("envelopes/{}", hex32(identity)), body, Some(signer)).await?;
+        self.send(reqwest::Method::POST, format!("envelopes/{}", hex(identity)), body, Some(signer)).await?;
         Ok(())
     }
 
     // Public records.
 
     pub async fn get_records(&self, identity: &Hash, app: &str, since: u64) -> Result<Page<Record>> {
-        let v = self.get(format!("records/{}/{}?since={since}", hex32(identity), app), None).await?;
+        let v = self.get(format!("records/{}/{}?since={since}", hex(identity), app), None).await?;
         Self::page(v, |r| Record::from_value(r.clone()))
     }
 
     pub async fn put_record(&self, record: &Record, signer: &Signer) -> Result<()> {
-        let path = format!("records/{}/{}/{}", hex32(&record.identity), record.app, encode_name(&record.name));
+        let path = format!("records/{}/{}/{}", hex(&record.identity), record.app, encode_name(&record.name));
         self.send(reqwest::Method::PUT, path, record.to_value().clone(), Some(signer)).await?;
         Ok(())
     }
 
-    pub async fn put_endorsed(&self, record: &Record, proof: &InclusionProof, signer: &Signer) -> Result<()> {
+    pub async fn put_endorsed(
+        &self,
+        record: &Record,
+        proof: &crate::record::InclusionProof,
+        signer: &Signer,
+    ) -> Result<()> {
         let path = format!(
             "records/{}/{}/{}/{}/endorsed",
-            hex32(&record.identity),
+            hex(&record.identity),
             record.app,
             encode_name(&record.name),
             record.version
@@ -563,13 +582,8 @@ impl NodeClient {
     // Inboxes.
 
     pub async fn post_inbox(&self, identity: &Hash, inbox: Inbox, item: &InboxItem) -> Result<()> {
-        self.send(
-            reqwest::Method::POST,
-            format!("inbox/{}/{}", hex32(identity), inbox.segment()),
-            item.to_value(),
-            None,
-        )
-        .await?;
+        self.send(reqwest::Method::POST, format!("inbox/{}/{}", hex(identity), inbox.segment()), item.to_value(), None)
+            .await?;
         Ok(())
     }
 
@@ -581,7 +595,7 @@ impl NodeClient {
         since: u64,
         signer: &Signer,
     ) -> Result<Page<InboxItem>> {
-        let path = format!("inbox/{}/{}/{}?since={since}", hex32(identity), inbox.segment(), hex32(holder));
+        let path = format!("inbox/{}/{}/{}?since={since}", hex(identity), inbox.segment(), hex(holder));
         Self::page(self.get(path, Some(signer)).await?, InboxItem::from_value)
     }
 
@@ -593,8 +607,7 @@ impl NodeClient {
         item: &Hash,
         signer: &Signer,
     ) -> Result<()> {
-        self.delete(format!("inbox/{}/{}/{}/{}", hex32(identity), inbox.segment(), hex32(holder), hex32(item)), signer)
-            .await
+        self.delete(format!("inbox/{}/{}/{}/{}", hex(identity), inbox.segment(), hex(holder), hex(item)), signer).await
     }
 
     // Registrations, key packages and tags.
@@ -606,13 +619,13 @@ impl NodeClient {
         cert: &Certificate,
         signer: &Signer,
     ) -> Result<()> {
-        let path = format!("registrations/{}/{}", hex32(identity), hex32(tag));
+        let path = format!("registrations/{}/{}", hex(identity), hex(tag));
         self.send(reqwest::Method::PUT, path, cert.to_value().clone(), Some(signer)).await?;
         Ok(())
     }
 
     pub async fn delete_registration(&self, identity: &Hash, tag: &Hash, client: &Hash, signer: &Signer) -> Result<()> {
-        self.delete(format!("registrations/{}/{}/{}", hex32(identity), hex32(tag), hex32(client)), signer).await
+        self.delete(format!("registrations/{}/{}/{}", hex(identity), hex(tag), hex(client)), signer).await
     }
 
     pub async fn post_key_packages(
@@ -623,37 +636,37 @@ impl NodeClient {
         signer: &Signer,
     ) -> Result<()> {
         let body = Value::Array(packages.iter().map(KeyPackage::to_value).collect());
-        self.send(reqwest::Method::POST, format!("keypackages/{}/{}", hex32(identity), hex32(tag)), body, Some(signer))
+        self.send(reqwest::Method::POST, format!("keypackages/{}/{}", hex(identity), hex(tag)), body, Some(signer))
             .await?;
         Ok(())
     }
 
     pub async fn get_key_packages(&self, identity: &Hash, tag: &Hash) -> Result<Vec<KeyPackage>> {
-        let v = self.get(format!("keypackages/{}/{}", hex32(identity), hex32(tag)), None).await?;
+        let v = self.get(format!("keypackages/{}/{}", hex(identity), hex(tag)), None).await?;
         Self::list(v, KeyPackage::from_value)
     }
 
     pub async fn delete_key_packages(&self, identity: &Hash, tag: &Hash, signer: &Signer) -> Result<()> {
-        self.delete(format!("keypackages/{}/{}", hex32(identity), hex32(tag)), signer).await
+        self.delete(format!("keypackages/{}/{}", hex(identity), hex(tag)), signer).await
     }
 
     pub async fn put_tag(&self, identity: &Hash, tag: &Hash, app: &str, current: bool, signer: &Signer) -> Result<()> {
         let body = Value::map([("app", app.into()), ("current", current.into())]);
-        self.send(reqwest::Method::PUT, format!("tags/{}/{}", hex32(identity), hex32(tag)), body, Some(signer)).await?;
+        self.send(reqwest::Method::PUT, format!("tags/{}/{}", hex(identity), hex(tag)), body, Some(signer)).await?;
         Ok(())
     }
 
     // Profiles and blobs.
 
     pub async fn get_profile(&self, identity: &Hash) -> Result<Vec<Profile>> {
-        let v = self.get(format!("profile/{}", hex32(identity)), None).await?;
+        let v = self.get(format!("profile/{}", hex(identity)), None).await?;
         Self::list(v, |p| Profile::from_value(p.clone()))
     }
 
     pub async fn put_profile(&self, profile: &Profile, signer: &Signer) -> Result<()> {
         self.send(
             reqwest::Method::PUT,
-            format!("profile/{}", hex32(&profile.identity)),
+            format!("profile/{}", hex(&profile.identity)),
             profile.to_value().clone(),
             Some(signer),
         )
@@ -665,7 +678,7 @@ impl NodeClient {
         let hash = sha256(data);
         self.send(
             reqwest::Method::PUT,
-            format!("blobs/{}/{}", hex32(identity), hex32(&hash)),
+            format!("blobs/{}/{}", hex(identity), hex(&hash)),
             data.to_vec().into(),
             Some(signer),
         )
@@ -674,7 +687,7 @@ impl NodeClient {
     }
 
     pub async fn get_blob(&self, identity: &Hash, hash: &Hash) -> Result<Option<Vec<u8>>> {
-        let v = self.get(format!("blobs/{}/{}", hex32(identity), hex32(hash)), None).await?;
+        let v = self.get(format!("blobs/{}/{}", hex(identity), hex(hash)), None).await?;
         Ok(match v {
             None => None,
             Some(v) => Some(v.as_bytes().ok_or(Error::Malformed("blob"))?.to_vec()).filter(|d| sha256(d) == *hash),
@@ -682,7 +695,7 @@ impl NodeClient {
     }
 
     pub async fn delete_blob(&self, identity: &Hash, hash: &Hash, signer: &Signer) -> Result<()> {
-        self.delete(format!("blobs/{}/{}", hex32(identity), hex32(hash)), signer).await
+        self.delete(format!("blobs/{}/{}", hex(identity), hex(hash)), signer).await
     }
 
     // Pairing.
@@ -695,7 +708,7 @@ impl NodeClient {
 
     /// Fetches the keys behind a pairing URL and checks them against the QR code's hash.
     pub async fn fetch_pairing(pairing_url: &str, hash: &Hash) -> Result<PairingKeys> {
-        let bytes = reqwest::get(pairing_url).await?.error_for_status()?.bytes().await?;
+        let bytes = http().get(pairing_url).send().await?.error_for_status()?.bytes().await?;
         let keys = PairingKeys::from_value(&Value::from_bytes(&bytes).ok_or(Error::Malformed("pairing keys"))?)?;
         if keys.hash() != *hash {
             return Err(Error::Refused("pairing keys don't match the QR code".into()));
@@ -705,7 +718,7 @@ impl NodeClient {
 
     pub async fn put_pairing_reply(pairing_url: &str, sealed: &[u8]) -> Result<()> {
         let body = Value::map([("sealed", sealed.to_vec().into())]).to_bytes();
-        let resp = reqwest::Client::new()
+        let resp = http()
             .put(format!("{pairing_url}/reply"))
             .header("content-type", "application/cbor")
             .body(body)
@@ -718,7 +731,7 @@ impl NodeClient {
     }
 
     pub async fn get_pairing_reply(pairing_url: &str) -> Result<Option<Vec<u8>>> {
-        let resp = reqwest::get(format!("{pairing_url}/reply")).await?;
+        let resp = http().get(format!("{pairing_url}/reply")).send().await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }

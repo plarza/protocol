@@ -296,7 +296,7 @@ A **backup file** holds a device's private keys, and for the master its next key
 }
 ```
 
-The password is turned into a 256-bit key with [Argon2id](https://en.wikipedia.org/wiki/Argon2), a deliberately slow and memory-hungry function that makes guessing passwords expensive. `salt`, `memory` (in KiB; 65536 KiB is 64 MiB), `iterations` and `parallelism` are its settings, chosen when the file is made. That key encrypts the contents with AES-256-GCM. The nonce is random, and the associated data is empty. The encrypted contents are a CBOR map:
+The password is turned into a 256-bit key with [Argon2id](https://en.wikipedia.org/wiki/Argon2), a deliberately slow and memory-hungry function that makes guessing passwords expensive. `salt`, `memory` (in KiB; 65536 KiB is 64 MiB), `iterations` and `parallelism` are its settings, chosen when the file is made. They are read before the password can be checked, so a reader refuses a file asking for more than 262144 KiB (256 MiB), 16 iterations or 4 lanes, and nobody makes one. That key encrypts the contents with AES-256-GCM. The nonce is random, and the associated data is empty. The encrypted contents are a CBOR map:
 
 - `identity`: the identity ID,
 - `key`: the device's private signing key (section 3),
@@ -541,11 +541,12 @@ Every function in `aza-core` is checked for every input: no indexing out of boun
 - **Heads and proof of work** (`heads.rs`): the changes a new change lists in `prev` are exactly those no other change lists, leaving out changes this software can't read and, after a theft, the disowned changes and everything descending from them; the work of a genesis change is exactly how many zero bits its Argon2id output starts with.
 - **Merkle trees** (`merkle.rs`): `root` and `path` equal RFC 9162's `MTH` and `PATH`, `verify` is section 2.1.3.2's algorithm, and every inclusion proof `path` makes verifies against `root`.
 
-Cryptography comes from formally verified implementations: SHA-256, HKDF, Ed25519 and X25519 from HACL*, and ML-DSA-65 and ML-KEM-768 (inside X-Wing) from libcrux. HPKE is built on them in `aza::crypto` and checked against the `hpke` crate.
+Cryptography comes from formally verified implementations: SHA-256, HKDF, Ed25519 and X25519 from HACL*, and ML-DSA-65 and ML-KEM-768 (inside X-Wing) from libcrux. HPKE is built on them in `aza::crypto`.
 
 Still trusted:
 - the HACL* and libcrux proofs, which are in F*, not Verus
 - RustCrypto's AES-256-GCM and Argon2id (no verified Rust Argon2id exists)
+- HPKE's key schedule in `aza::crypto`, written from RFC 9180 and checked by nothing but the tests
 - the table of eight small-order points, computed from curve25519-dalek's torsion subgroup
 - the checks outside the core that `parse.rs`, `accept.rs` and `access.rs` take as facts: FIPS 203's key check, the Public Suffix List, URL parsing, signature checks, and the code that gathers those facts
 - everything else outside `aza-core`: parsing objects other than changes, the client library, and the node's HTTP and storage code
@@ -556,4 +557,5 @@ Everything apps and other implementations depend on is in the sections above. Th
 
 - ML-DSA-65 signs hedged, with fresh randomness, as FIPS 204 recommends.
 - A saved client or aza app only leaves the library encrypted with AES-256-GCM under a `StorageKey` (`seal` and `open`). The unencrypted form, for the operating system's keychain, needs the `keychain` feature, which only AzaKit turns on.
-- The node keeps at most 100,000 changes per log and 10,000 inbox items per holder, and 100 MB of other data per identity unless `--quota` says otherwise.
+- The node keeps at most 100,000 changes per log, inbox items of at most 1 MiB and 100 MB of them per identity, and 100 MB of other data per identity unless `--quota` says otherwise.
+- A new device shows a handle only once its DNS record names the identity, and joins only once the person confirms (`Joined::confirm`).

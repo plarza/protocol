@@ -32,7 +32,7 @@ pub struct Identity {
 
 impl std::fmt::Debug for Identity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Identity({}, {} changes)", hex::encode(&self.id[..8]), self.changes.len())
+        write!(f, "Identity({}, {} changes)", crate::node::hex(&self.id[..8]), self.changes.len())
     }
 }
 

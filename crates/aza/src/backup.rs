@@ -7,6 +7,15 @@ use crate::error::{Error, Result};
 pub const MEMORY_KIB: u32 = 65536;
 pub const ITERATIONS: u32 = 3;
 pub const PARALLELISM: u32 = 1;
+/// The most a backup file may ask for (section 8.1): its settings are read before the password
+/// is checked, so a crafted file could otherwise ask for more memory or time than any phone has.
+pub const MAX_MEMORY_KIB: u32 = 262144;
+pub const MAX_ITERATIONS: u32 = 16;
+pub const MAX_PARALLELISM: u32 = 4;
+
+fn settings_ok(memory: u32, iterations: u32, parallelism: u32) -> bool {
+    memory <= MAX_MEMORY_KIB && iterations <= MAX_ITERATIONS && parallelism <= MAX_PARALLELISM
+}
 
 /// What a backup file holds: a device's private keys and, for a master, its next key.
 #[derive(Clone, Debug)]
@@ -62,6 +71,9 @@ pub fn write_with(
     if password.is_empty() {
         return Err(Error::Refused("a backup file needs a password".into()));
     }
+    if !settings_ok(memory, iterations, parallelism) {
+        return Err(Error::Malformed("Argon2id settings"));
+    }
     let salt = crypto::random::<16>();
     let nonce = crypto::random::<12>();
     let key = crypto::argon2id(password.as_bytes(), &salt, memory, iterations, parallelism)
@@ -94,8 +106,11 @@ pub fn open(file: &[u8], password: &str) -> Result<Contents> {
     let a = v.get("argon2id").ok_or_else(bad)?;
     let num = |k: &str| a.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(bad);
     let salt = a.get("salt").and_then(Value::as_bytes).ok_or_else(bad)?;
-    let key = crypto::argon2id(password.as_bytes(), salt, num("memory")?, num("iterations")?, num("parallelism")?)
-        .ok_or_else(bad)?;
+    let (memory, iterations, parallelism) = (num("memory")?, num("iterations")?, num("parallelism")?);
+    if !settings_ok(memory, iterations, parallelism) {
+        return Err(bad());
+    }
+    let key = crypto::argon2id(password.as_bytes(), salt, memory, iterations, parallelism).ok_or_else(bad)?;
     let nonce = v.get("nonce").and_then(Value::as_bytes).ok_or_else(bad)?;
     let ciphertext = v.get("ciphertext").and_then(Value::as_bytes).ok_or_else(bad)?;
     let plain = crypto::aes_decrypt(&key, nonce, ciphertext, b"").ok_or(Error::BadPassword)?;

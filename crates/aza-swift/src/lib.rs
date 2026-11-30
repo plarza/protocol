@@ -11,6 +11,7 @@
 use aza::Value;
 use aza::aza_app::{AzaApp, Endorse, Pairing};
 use aza::client::Client;
+use aza::node::hex;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -60,7 +61,7 @@ impl From<aza::Error> for AzaError {
 
 type R<T> = Result<T, AzaError>;
 
-fn hex32(s: &str) -> R<[u8; 32]> {
+fn unhex(s: &str) -> R<[u8; 32]> {
     aza::node::parse_hex32(s).ok_or(AzaError::Malformed { message: "expected 64 lowercase hex digits".into() })
 }
 
@@ -131,7 +132,7 @@ pub struct ApprovalInfo {
 fn asked(r: aza::certificate::Request) -> ApprovalInfo {
     ApprovalInfo {
         app: r.app,
-        client: hex::encode(aza::crypto::fingerprint(&r.client)),
+        client: hex(&aza::crypto::fingerprint(&r.client)),
         scopes: r.scopes,
         label: r.label,
         time: None,
@@ -157,10 +158,10 @@ async fn profile_of(node: &aza::node::NodeClient, log: &aza::identity::Identity)
     };
     let pic = p.and_then(|p| p.picture());
     Ok(ProfileInfo {
-        identity: hex::encode(log.id),
+        identity: hex(&log.id),
         name: p.and_then(|p| p.name().map(str::to_string)),
         handle,
-        picture_hash: pic.as_ref().map(|p| hex::encode(p.hash)),
+        picture_hash: pic.as_ref().map(|p| hex(&p.hash)),
         picture_type: pic.map(|p| p.r#type),
     })
 }
@@ -205,11 +206,11 @@ impl AzaClient {
 
     /// The identity ID once signed in.
     pub async fn identity(&self) -> Option<String> {
-        self.inner.lock().await.identity().ok().map(hex::encode)
+        self.inner.lock().await.identity().ok().map(|i| hex(&i))
     }
 
     pub async fn fingerprint(&self) -> String {
-        hex::encode(self.inner.lock().await.fingerprint())
+        hex(&self.inner.lock().await.fingerprint())
     }
 
     /// Takes the return URL the aza app opened (`…#aza=…`) and uploads the certificate.
@@ -319,19 +320,19 @@ impl AzaClient {
             .inbox()
             .await?
             .into_iter()
-            .map(|m| MessageInfo { item: hex::encode(m.item), inbox: m.inbox.segment(), plaintext: m.plaintext })
+            .map(|m| MessageInfo { item: hex(&m.item), inbox: m.inbox.segment(), plaintext: m.plaintext })
             .collect())
     }
 
     pub async fn delete_message(&self, inbox: String, item: String) -> R<()> {
         let inbox = aza::node::Inbox::parse(&inbox).ok_or(AzaError::Malformed { message: "inbox".into() })?;
-        let m = aza::client::Message { inbox, item: hex32(&item)?, plaintext: Vec::new() };
+        let m = aza::client::Message { inbox, item: unhex(&item)?, plaintext: Vec::new() };
         self.inner.lock().await.delete_message(&m).await?;
         Ok(())
     }
 
     pub async fn send_contact_request(&self, recipient: String, recipient_node: String, note: Option<String>) -> R<()> {
-        self.inner.lock().await.send_contact_request(&hex32(&recipient)?, &recipient_node, note.as_deref()).await?;
+        self.inner.lock().await.send_contact_request(&unhex(&recipient)?, &recipient_node, note.as_deref()).await?;
         Ok(())
     }
 }
@@ -373,11 +374,11 @@ impl AzaDevice {
     }
 
     pub async fn identity(&self) -> String {
-        hex::encode(self.inner.lock().await.identity)
+        hex(&self.inner.lock().await.identity)
     }
 
     pub async fn device_id(&self) -> String {
-        hex::encode(self.inner.lock().await.device().id)
+        hex(&self.inner.lock().await.device().id)
     }
 
     pub async fn holds_master(&self) -> bool {
@@ -398,7 +399,7 @@ impl AzaDevice {
             .log()
             .devices()
             .into_iter()
-            .map(|d| DeviceInfo { id: hex::encode(d.id), label: d.label, master: d.master, current: d.current })
+            .map(|d| DeviceInfo { id: hex(&d.id), label: d.label, master: d.master, current: d.current })
             .collect()
     }
 
@@ -439,17 +440,17 @@ impl AzaDevice {
             .filter(|a| a.certificate.check(&log).is_ok())
             .map(|a| ApprovalInfo {
                 app: a.certificate.app.clone(),
-                client: hex::encode(a.certificate.client_fp()),
+                client: hex(&a.certificate.client_fp()),
                 scopes: a.certificate.scopes.clone(),
                 label: a.label,
                 time: Some(a.certificate.time),
-                by: Some(hex::encode(a.certificate.by)),
+                by: Some(hex(&a.certificate.by)),
             })
             .collect())
     }
 
     pub async fn revoke_client(&self, client: String) -> R<()> {
-        self.inner.lock().await.revoke_client(&hex32(&client)?).await?;
+        self.inner.lock().await.revoke_client(&unhex(&client)?).await?;
         Ok(())
     }
 
@@ -461,12 +462,12 @@ impl AzaDevice {
 
     /// Approves a new device from its pairing QR code; returns its device ID.
     pub async fn approve_pairing(&self, qr: String) -> R<String> {
-        Ok(hex::encode(self.inner.lock().await.approve_pairing(&qr).await?))
+        Ok(hex(&self.inner.lock().await.approve_pairing(&qr).await?))
     }
 
     /// Signs out a device, endorsing every post made through its approvals.
     pub async fn sign_out(&self, device: String) -> R<()> {
-        self.inner.lock().await.sign_out(&hex32(&device)?, Endorse::AllExcept(Vec::new())).await?;
+        self.inner.lock().await.sign_out(&unhex(&device)?, Endorse::AllExcept(Vec::new())).await?;
         Ok(())
     }
 
@@ -519,10 +520,10 @@ impl AzaDevice {
     /// Removes a device for good with the master, keeping its changes up to `keep`.
     pub async fn remove_device(&self, device: String, keep: Option<String>) -> R<()> {
         let keep = match keep {
-            Some(k) => Some(hex32(&k)?),
+            Some(k) => Some(unhex(&k)?),
             None => None,
         };
-        self.inner.lock().await.remove_device(&hex32(&device)?, keep, Endorse::AllExcept(Vec::new())).await?;
+        self.inner.lock().await.remove_device(&unhex(&device)?, keep, Endorse::AllExcept(Vec::new())).await?;
         Ok(())
     }
 
@@ -535,8 +536,8 @@ impl AzaDevice {
             .await?
             .into_iter()
             .map(|(item, r)| ContactRequestInfo {
-                item: hex::encode(item),
-                sender: hex::encode(r.identity),
+                item: hex(&item),
+                sender: hex(&r.identity),
                 app: r.app,
                 note: r.note,
             })
@@ -545,7 +546,7 @@ impl AzaDevice {
 
     pub async fn accept_contact_request(&self, item: String) -> R<()> {
         let mut a = self.inner.lock().await;
-        let item = hex32(&item)?;
+        let item = unhex(&item)?;
         let (_, req) = a
             .contact_requests()
             .await?
@@ -575,16 +576,54 @@ impl AzaPairing {
         self.inner.qr.clone()
     }
 
-    /// The joined device once another device has approved; `NotFound` until then. Show its
-    /// profile and keep the device only if the person confirms it's theirs.
-    pub async fn finish(&self) -> R<Arc<AzaDevice>> {
-        Ok(AzaDevice::wrap(self.inner.finish().await?.confirm()))
+    /// Whose identity this machine joined, once another device has approved; `NotFound` until
+    /// then. Show it, and keep the device (`confirm`) only if the person says it's theirs.
+    pub async fn finish(&self) -> R<Arc<AzaJoined>> {
+        let joined = self.inner.finish(&aza::handle::DohResolver::default()).await?;
+        Ok(Arc::new(AzaJoined {
+            identity: hex(&joined.identity),
+            name: joined.name.clone(),
+            handle: joined.handle.clone(),
+            joined: std::sync::Mutex::new(Some(joined)),
+        }))
+    }
+}
+
+/// A machine that joined an identity, before the person confirms it's theirs. `handle` is set
+/// only once its DNS record names the identity.
+#[derive(uniffi::Object)]
+pub struct AzaJoined {
+    identity: String,
+    name: Option<String>,
+    handle: Option<String>,
+    joined: std::sync::Mutex<Option<aza::aza_app::Joined>>,
+}
+
+#[uniffi::export]
+impl AzaJoined {
+    pub fn identity(&self) -> String {
+        self.identity.clone()
+    }
+
+    pub fn name(&self) -> Option<String> {
+        self.name.clone()
+    }
+
+    pub fn handle(&self) -> Option<String> {
+        self.handle.clone()
+    }
+
+    /// The person confirmed: this machine's device, to save. Works once.
+    pub fn confirm(&self) -> R<Arc<AzaDevice>> {
+        let joined =
+            self.joined.lock().unwrap().take().ok_or(AzaError::NotFound { message: "already confirmed".into() })?;
+        Ok(AzaDevice::wrap(joined.confirm()))
     }
 }
 
 /// Whether a handle's `_aza` DNS record names this identity.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn verify_handle(handle: String, identity: String) -> bool {
-    let Ok(id) = hex32(&identity) else { return false };
+    let Ok(id) = unhex(&identity) else { return false };
     aza::handle::verify(&aza::handle::DohResolver::default(), &handle, &id).await
 }

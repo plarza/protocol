@@ -2,8 +2,8 @@
 //!
 //! SHA-256, HKDF and Ed25519 are HACL*'s formally verified implementations; ML-DSA-65 and X-Wing
 //! (ML-KEM-768 with HACL*'s X25519) are libcrux's (all through `libcrux`). Sealing is HPKE base
-//! mode (RFC 9180) built here on those, checked to interoperate with the `hpke` crate. The encoding rules section 3 adds to Ed25519 are checked
-//! by the Verus-verified `aza_core::ed25519`.
+//! mode (RFC 9180) built here on those. The encoding rules section 3 adds to Ed25519 are checked by
+//! the Verus-verified `aza_core::ed25519`.
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use libcrux_ml_dsa::ml_dsa_65;
 use libcrux_traits::kem::arrayref::Kem;
@@ -75,10 +75,8 @@ pub fn argon2id(password: &[u8], salt: &[u8], memory_kib: u32, iterations: u32, 
 pub struct SigningKey {
     secret: [u8; 64],
     public: Vec<u8>,
-}
-
-fn ml_dsa_pair(seed: &[u8; 64]) -> ml_dsa_65::MLDSA65KeyPair {
-    ml_dsa_65::generate_key_pair(seed[32..].try_into().unwrap())
+    /// The ML-DSA-65 signing key the seed expands to, kept so signing doesn't expand it again.
+    ml_dsa: Box<ml_dsa_65::MLDSA65SigningKey>,
 }
 
 impl SigningKey {
@@ -89,9 +87,10 @@ impl SigningKey {
     pub fn from_secret(secret: &[u8; 64]) -> SigningKey {
         let mut ed_public = [0u8; 32];
         libcrux_ed25519::secret_to_public(&mut ed_public, secret[..32].try_into().unwrap());
+        let pair = ml_dsa_65::generate_key_pair(secret[32..].try_into().unwrap());
         let mut public = ed_public.to_vec();
-        public.extend_from_slice(ml_dsa_pair(secret).verification_key.as_ref());
-        SigningKey { secret: *secret, public }
+        public.extend_from_slice(pair.verification_key.as_ref());
+        SigningKey { secret: *secret, public, ml_dsa: Box::new(pair.signing_key) }
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<SigningKey> {
@@ -114,8 +113,8 @@ impl SigningKey {
         let mut sig = libcrux_ed25519::sign(message, self.secret[..32].try_into().unwrap())
             .expect("Ed25519 signing can't fail")
             .to_vec();
-        let ml = ml_dsa_65::sign(&ml_dsa_pair(&self.secret).signing_key, message, b"", random::<32>())
-            .expect("an empty context is always allowed");
+        let ml =
+            ml_dsa_65::sign(&self.ml_dsa, message, b"", random::<32>()).expect("an empty context is always allowed");
         sig.extend_from_slice(ml.as_ref());
         sig
     }
@@ -123,7 +122,7 @@ impl SigningKey {
 
 impl std::fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SigningKey({})", hex::encode(&self.fingerprint()[..8]))
+        write!(f, "SigningKey({})", crate::node::hex(&self.fingerprint()[..8]))
     }
 }
 
@@ -163,6 +162,8 @@ fn verify_ml_dsa(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
 pub struct EncKey {
     secret: [u8; 32],
     public: Vec<u8>,
+    /// The expanded decapsulation key, kept so opening doesn't expand it again.
+    dk: Box<[u8; XWING_DK_LEN]>,
 }
 
 fn xwing_keys(seed: &[u8; 32]) -> ([u8; ENC_PUBLIC_KEY_LEN], [u8; XWING_DK_LEN]) {
@@ -178,7 +179,8 @@ impl EncKey {
     }
 
     pub fn from_secret(secret: &[u8; 32]) -> EncKey {
-        EncKey { secret: *secret, public: xwing_keys(secret).0.to_vec() }
+        let (ek, dk) = xwing_keys(secret);
+        EncKey { secret: *secret, public: ek.to_vec(), dk: Box::new(dk) }
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<EncKey> {
@@ -198,9 +200,8 @@ impl EncKey {
         if sealed.len() < ENCAPSULATED_LEN {
             return None;
         }
-        let (_, dk) = xwing_keys(&self.secret);
         let mut ss = [0u8; 32];
-        libcrux_kem::XWing::decaps(&mut ss, sealed[..ENCAPSULATED_LEN].try_into().ok()?, &dk).ok()?;
+        libcrux_kem::XWing::decaps(&mut ss, sealed[..ENCAPSULATED_LEN].try_into().ok()?, &self.dk).ok()?;
         let (key, nonce) = key_schedule(&ss, SEAL_INFO);
         aes_decrypt(&key, &nonce, &sealed[ENCAPSULATED_LEN..], b"")
     }
@@ -208,7 +209,7 @@ impl EncKey {
 
 impl std::fmt::Debug for EncKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "EncKey({})", hex::encode(&fingerprint(&self.public)[..8]))
+        write!(f, "EncKey({})", crate::node::hex(&fingerprint(&self.public)[..8]))
     }
 }
 

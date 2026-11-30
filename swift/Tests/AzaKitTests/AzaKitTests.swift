@@ -14,7 +14,7 @@ func startNode() async throws -> (url: String, process: Process) {
     p.standardError = FileHandle.nullDevice
     try p.run()
     for _ in 0..<50 {
-        if (try? await URLSession.shared.data(from: URL(string: "\(url)/aza/v1/pairing/x")!)) != nil { break }
+        if (try? await URLSession.shared.data(from: URL(string: "\(url)/healthz")!)) != nil { break }
         try await Task.sleep(for: .milliseconds(100))
     }
     return (url, p)
