@@ -49,7 +49,11 @@
         version = "0.1.0";
         inherit src;
         strictDeps = true;
-        cargoExtraArgs = "--locked --workspace";
+        # AzaKit (aza-swift) is built for Apple platforms only, by scripts/build-swift.sh and the
+        # pre-push hook; uniffi-bindgen does not build from crane's vendored sources.
+        cargoExtraArgs = "--locked --workspace --exclude aza-swift";
+        # The client library's HTTP client loads the system's CA certificates; the sandbox has none.
+        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         nativeBuildInputs = [
           pkgs.cmake
           pkgs.perl
