@@ -41,7 +41,7 @@ async fn taking_control_survives_a_provider_that_publishes_its_own_handoff() {
     // The person logs in on a phone; the provider's master adds it and approves an app.
     let pairing = Pairing::start(&node, "Phone").await.unwrap();
     let old_phone = hosted.approve_pairing(&pairing.qr).await.unwrap();
-    let mut phone = pairing.finish().await.unwrap().confirm();
+    let mut phone = pairing.finish(&aza_tests::FakeDns::default()).await.unwrap().confirm();
     let (mut plarza, req) = Client::new("plarza.com", &[SIGN_IN, PUBLISH], "https://plarza.com/aza").unwrap();
     let returned = hosted.approve_url(&req.approve_url()).await.unwrap();
     plarza.receive_certificate_url(&returned).await.unwrap();

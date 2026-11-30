@@ -12,8 +12,8 @@ TARGETS=(${=${ONLY:-aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin
 OUT=swift/Generated
 TARGET=${CARGO_TARGET_DIR:-target}
 
-export IPHONEOS_DEPLOYMENT_TARGET=26.0
-export MACOSX_DEPLOYMENT_TARGET=26.0
+export IPHONEOS_DEPLOYMENT_TARGET=27.0
+export MACOSX_DEPLOYMENT_TARGET=27.0
 for t in $TARGETS; do
   cargo build $FLAG -p aza-swift --lib --target $t
 done

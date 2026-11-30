@@ -3,30 +3,33 @@ name = "aza"
 description = "aza identity: protocol objects, checks, and the client library for the aza app, apps, clients, providers and nodes"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
+# The client library: the aza app, app clients, app servers, providers, and the HTTP client for
+# nodes and DNS. A node needs none of it, so it doesn't link an HTTP client or TLS.
+client = ["dep:reqwest", "dep:serde_json", "dep:tokio"]
 # Saved clients and aza apps unencrypted, for the operating system's keychain (AzaKit). Without it
 # they only come out encrypted under a StorageKey.
-keychain = []
+keychain = ["client"]
 
 [dependencies]
-aes-gcm = "0.11"
-argon2 = "0.6"
+aes-gcm = "0.11.1"
+argon2 = "0.6.0"
 aza-core.workspace = true
-base64 = "0.22"
-getrandom = "0.4"
-hex = "0.4"
-libcrux-ed25519 = "0.0.10"
-libcrux-hkdf = "0.0.9"
-libcrux-kem = "0.0.10"
-libcrux-ml-dsa = "0.0.11"
-libcrux-ml-kem = "0.0.11"
-libcrux-sha2 = "0.0.9"
-libcrux-traits = "0.0.9"
-psl = "2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1", features = ["sync", "time"] }
-url = "2"
+base64.workspace = true
+getrandom = "0.4.3"
+libcrux-ed25519 = "0.0.11"
+libcrux-hkdf = "0.0.10"
+libcrux-kem = "0.0.11"
+libcrux-ml-dsa = "0.0.12"
+libcrux-ml-kem = "0.0.12"
+libcrux-sha2.workspace = true
+libcrux-traits = "0.0.10"
+psl = "2.1.267"
+reqwest = { workspace = true, optional = true }
+serde_json = { version = "1.0.154", optional = true }
+thiserror = "2.0.21"
+tokio = { workspace = true, optional = true, features = ["rt"] }
+url = "2.5.9"

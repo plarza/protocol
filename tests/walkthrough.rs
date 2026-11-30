@@ -37,7 +37,7 @@ async fn walkthrough() {
     // 3. Laptop: the Mac pairs through the node; the iPhone approves it.
     let pairing = Pairing::start(&node, "MacBook").await.unwrap();
     let mac_id = phone.approve_pairing(&pairing.qr).await.unwrap();
-    let joined = pairing.finish().await.unwrap();
+    let joined = pairing.finish(&aza_tests::FakeDns::default()).await.unwrap();
     assert_eq!(joined.identity, id);
     assert_eq!(joined.name.as_deref(), Some("aiden"));
     let mut mac = joined.confirm();
@@ -234,7 +234,7 @@ async fn walkthrough() {
     let friend_id = provider.sign_up("friend@example.com").await.unwrap();
     let pairing = Pairing::start(&node, "Friend's phone").await.unwrap();
     provider.add_device("friend@example.com", &pairing.qr).await.unwrap();
-    let mut friend = pairing.finish().await.unwrap().confirm();
+    let mut friend = pairing.finish(&aza_tests::FakeDns::default()).await.unwrap().confirm();
     assert_eq!(friend.identity, friend_id);
     friend.set_name("friend").await.unwrap();
     let hosted_master = friend.log().master().unwrap().id;

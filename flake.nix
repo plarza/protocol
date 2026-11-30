@@ -23,19 +23,16 @@
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
       };
-      craneLib = (crane.mkLib pkgs).overrideToolchain pkgs.rust-bin.stable."1.99.1".default;
+      # The toolchain rust-toolchain.toml names.
+      craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml);
+      src = craneLib.cleanCargoSource ./.;
       args = {
         pname = "aza-node";
         version = "0.1.0";
-        src = craneLib.cleanCargoSource ./.;
+        inherit src;
         strictDeps = true;
         doCheck = false;
         cargoExtraArgs = "--locked -p aza-node";
-        nativeBuildInputs = [
-          pkgs.cmake
-          pkgs.perl
-          pkgs.rustPlatform.bindgenHook
-        ];
         CARGO_BUILD_RUSTFLAGS = "-C target-cpu=x86-64-v3";
       };
       aza-node = craneLib.buildPackage (
@@ -45,11 +42,38 @@
           meta.mainProgram = "aza-node";
         }
       );
+      # The whole workspace, for the checks CI runs before production builds anything: the
+      # client library's HTTP stack brings aws-lc-rs, which needs these to build.
+      workspace = {
+        pname = "aza";
+        version = "0.1.0";
+        inherit src;
+        strictDeps = true;
+        cargoExtraArgs = "--locked --workspace";
+        nativeBuildInputs = [
+          pkgs.cmake
+          pkgs.perl
+          pkgs.rustPlatform.bindgenHook
+        ];
+      };
+      workspaceArtifacts = craneLib.buildDepsOnly workspace;
     in
     {
       packages.${system} = {
         inherit aza-node;
         default = aza-node;
+      };
+
+      checks.${system} = {
+        fmt = craneLib.cargoFmt { inherit src; };
+        clippy = craneLib.cargoClippy (
+          workspace
+          // {
+            cargoArtifacts = workspaceArtifacts;
+            cargoClippyExtraArgs = "--all-targets -- -D warnings";
+          }
+        );
+        tests = craneLib.cargoTest (workspace // { cargoArtifacts = workspaceArtifacts; });
       };
 
       nixosModules.default =

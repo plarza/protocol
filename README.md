@@ -503,15 +503,15 @@ This repository implements everything above.
 | Crate | What it is |
 |---|---|
 | `crates/aza-core` | The Verus-verified core: deterministic CBOR, Ed25519's encoding rules and names in paths (section 3), parsing, resolving and reading a change log and its heads (section 5), accepting certificates and records (sections 7 and 10), endorsements with RFC 9162 Merkle trees (section 10), what a node keeps and who may ask it what (section 11), and counting proof of work (section 12). It takes no cryptographic decisions: callers pass in hashes, fingerprints and whether each signature is valid. |
-| `crates/aza` | Cryptography, every protocol object and the checks readers make, and the client library: the aza app (`aza_app`), app clients (`client`), apps checking sign-ins (`app`), hosted-master providers (`provider`) and an HTTP client for nodes (`node`). |
+| `crates/aza` | Cryptography, every protocol object and the checks readers make, and, with the `client` feature, the client library: the aza app (`aza_app`), app clients (`client`), apps checking sign-ins (`app`), hosted-master providers (`provider`) and an HTTP client for nodes (`node`). The node builds without it, so it links no HTTP client or TLS. |
 | `crates/aza-node` | The node: every request of section 11.1 over HTTP, stored in SQLite. |
 | `crates/aza-swift`, `swift/`, `Package.swift` | `AzaKit`, the client library for iOS and macOS apps: Swift bindings (UniFFI) built into an XCFramework by `scripts/build-swift.sh`. `AzaClient` is one client of one app, `AzaDevice` the aza app's side, `AzaPairing` a new device joining. Apps add this repository as a Swift package; `scripts/release-swift.sh <version>` releases it. |
-| `tests` | End-to-end tests: real nodes on loopback ports, driven through the client library. |
+| `tests` | End-to-end tests, the workspace's root package: real nodes on loopback ports, driven through the client library. |
 
 ### Commands
 
 ```sh
-cargo verus verify --manifest-path crates/aza-core/Cargo.toml   # needs Verus 0.2026.10.26 on PATH
+cargo verus verify --manifest-path crates/aza-core/Cargo.toml   # needs Verus 0.2026.11.22 on PATH
 cargo test                                                     # every end-to-end test
 ./scripts/build-swift.sh && swift test                         # AzaKit, then its end-to-end test (needs cargo build --release -p aza-node)
 cargo run -p aza-node -- --url https://node.example --listen 0.0.0.0:8080 --db aza-node.db

@@ -1,4 +1,4 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.4
 // AzaKit: the aza client library for iOS and macOS apps, from swift/. scripts/build-swift.sh
 // builds the XCFramework into swift/Generated and the bindings into swift/Sources/AzaKit, and
 // this package uses that local build when there is one. Everyone else gets the XCFramework
@@ -17,7 +17,7 @@ let ffi: Target = FileManager.default.fileExists(atPath: "\(Context.packageDirec
 
 let package = Package(
     name: "AzaKit",
-    platforms: [.iOS(.v26), .macOS(.v26)],
+    platforms: [.iOS(.v27), .macOS(.v27)],
     products: [.library(name: "AzaKit", targets: ["AzaKit"])],
     targets: [
         ffi,
@@ -25,7 +25,6 @@ let package = Package(
             name: "AzaKit",
             dependencies: ["AzaKitFFI"],
             path: "swift/Sources/AzaKit",
-            swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [.linkedFramework("Security"), .linkedFramework("SystemConfiguration")]
         ),
         .testTarget(name: "AzaKitTests", dependencies: ["AzaKit"], path: "swift/Tests/AzaKitTests"),

@@ -1,19 +1,44 @@
+# The root package is the end-to-end tests in tests/: real nodes over HTTP, driven through the
+# client library.
+[package]
+name = "aza-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+path = "tests/support/mod.rs"
+
+[dependencies]
+aza = { workspace = true, features = ["client"] }
+aza-node.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+
 [workspace]
 resolver = "3"
-members = ["crates/aza-core", "crates/aza", "crates/aza-node", "crates/aza-swift", "tests"]
+members = ["crates/aza-core", "crates/aza", "crates/aza-node", "crates/aza-swift"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 aza-core = { path = "crates/aza-core" }
 aza = { path = "crates/aza" }
 aza-node = { path = "crates/aza-node" }
-vstd = "=0.0.0-2026-10-25-0158"
-verus_builtin = "=0.0.0-2026-10-11-0230"
-verus_builtin_macros = "=0.0.0-2026-10-25-0158"
+# Verus's crates move together, at the release `cargo verus` runs (README, "Building").
+vstd = "=0.0.0-2026-11-22-0344"
+verus_builtin = "=0.0.0-2026-11-22-0344"
+verus_builtin_macros = "=0.0.0-2026-11-22-0344"
+libcrux-sha2 = "0.0.10"
+base64 = "0.23.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+tokio = "1.54.1"
 
 # Argon2id at 64 MiB and ML-DSA are unusable unoptimised; keep dependencies fast in debug builds.
 [profile.dev.package."*"]

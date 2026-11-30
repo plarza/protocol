@@ -3,11 +3,11 @@ name = "aza-node"
 description = "An aza node: stores change logs and everything identities keep, over HTTP"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 aza.workspace = true
-hex = "0.4"
-rusqlite = { version = "0.41", features = ["bundled"] }
-tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
