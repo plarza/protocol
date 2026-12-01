@@ -46,6 +46,13 @@ fileprivate extension ForeignBytes {
             data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
         )
     }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
 }
 
 // Converter for `&[u8]` / `[ByRef] bytes` arguments.
@@ -84,6 +91,21 @@ fileprivate enum FfiConverterByRefBytes: FfiConverter {
 
     static func write(_ value: Data, into buf: inout [UInt8]) {
         fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
     }
 }
 
@@ -1168,7 +1190,7 @@ public func FfiConverterTypeAzaClient_lift(_ handle: UInt64) throws -> AzaClient
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAzaClient_lower(_ value: AzaClient) -> UInt64 {
+@Sendable public func FfiConverterTypeAzaClient_lower(_ value: AzaClient) -> UInt64 {
     return FfiConverterTypeAzaClient.lower(value)
 }
 
@@ -1884,8 +1906,172 @@ public func FfiConverterTypeAzaDevice_lift(_ handle: UInt64) throws -> AzaDevice
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAzaDevice_lower(_ value: AzaDevice) -> UInt64 {
+@Sendable public func FfiConverterTypeAzaDevice_lower(_ value: AzaDevice) -> UInt64 {
     return FfiConverterTypeAzaDevice.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A machine that joined an identity, before the person confirms it's theirs. `handle` is set
+ * only once its DNS record names the identity.
+ */
+public protocol AzaJoinedProtocol: AnyObject, Sendable {
+    
+    /**
+     * The person confirmed: this machine's device, to save. Works once.
+     */
+    func confirm() throws  -> AzaDevice
+    
+    func handle()  -> String?
+    
+    func identity()  -> String
+    
+    func name()  -> String?
+    
+}
+/**
+ * A machine that joined an identity, before the person confirms it's theirs. `handle` is set
+ * only once its DNS record names the identity.
+ */
+open class AzaJoined: AzaJoinedProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_aza_kit_fn_clone_azajoined(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_aza_kit_fn_free_azajoined(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The person confirmed: this machine's device, to save. Works once.
+     */
+open func confirm()throws  -> AzaDevice  {
+    return try  FfiConverterTypeAzaDevice_lift(try rustCallWithError(FfiConverterTypeAzaError_lift) {
+        uniffiCallStatus in
+    uniffi_aza_kit_fn_method_azajoined_confirm(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func handle() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_aza_kit_fn_method_azajoined_handle(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func identity() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_aza_kit_fn_method_azajoined_identity(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func name() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_aza_kit_fn_method_azajoined_name(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAzaJoined: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = AzaJoined
+
+    public static func lift(_ handle: UInt64) throws -> AzaJoined {
+        return AzaJoined(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: AzaJoined) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AzaJoined {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: AzaJoined, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAzaJoined_lift(_ handle: UInt64) throws -> AzaJoined {
+    return try FfiConverterTypeAzaJoined.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAzaJoined_lower(_ value: AzaJoined) -> UInt64 {
+    return FfiConverterTypeAzaJoined.lower(value)
 }
 
 
@@ -1900,10 +2086,10 @@ public func FfiConverterTypeAzaDevice_lower(_ value: AzaDevice) -> UInt64 {
 public protocol AzaPairingProtocol: AnyObject, Sendable {
     
     /**
-     * The joined device once another device has approved; `NotFound` until then. Show its
-     * profile and keep the device only if the person confirms it's theirs.
+     * Whose identity this machine joined, once another device has approved; `NotFound` until
+     * then. Show it, and keep the device (`confirm`) only if the person says it's theirs.
      */
-    func finish() async throws  -> AzaDevice
+    func finish() async throws  -> AzaJoined
     
     func qr()  -> String
     
@@ -1981,10 +2167,10 @@ public static func start(node: String, label: String)async throws  -> AzaPairing
 
     
     /**
-     * The joined device once another device has approved; `NotFound` until then. Show its
-     * profile and keep the device only if the person confirms it's theirs.
+     * Whose identity this machine joined, once another device has approved; `NotFound` until
+     * then. Show it, and keep the device (`confirm`) only if the person says it's theirs.
      */
-open func finish()async throws  -> AzaDevice  {
+open func finish()async throws  -> AzaJoined  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -1995,7 +2181,7 @@ open func finish()async throws  -> AzaDevice  {
             pollFunc: ffi_aza_kit_rust_future_poll_u64,
             completeFunc: ffi_aza_kit_rust_future_complete_u64,
             freeFunc: ffi_aza_kit_rust_future_free_u64,
-            liftFunc: FfiConverterTypeAzaDevice_lift,
+            liftFunc: FfiConverterTypeAzaJoined_lift,
             errorHandler: FfiConverterTypeAzaError_lift
         )
 }
@@ -2050,7 +2236,7 @@ public func FfiConverterTypeAzaPairing_lift(_ handle: UInt64) throws -> AzaPairi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAzaPairing_lower(_ value: AzaPairing) -> UInt64 {
+@Sendable public func FfiConverterTypeAzaPairing_lower(_ value: AzaPairing) -> UInt64 {
     return FfiConverterTypeAzaPairing.lower(value)
 }
 
@@ -2143,7 +2329,7 @@ public func FfiConverterTypeApprovalInfo_lift(_ buf: RustBuffer) throws -> Appro
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeApprovalInfo_lower(_ value: ApprovalInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeApprovalInfo_lower(_ value: ApprovalInfo) -> RustBuffer {
     return FfiConverterTypeApprovalInfo.lower(value)
 }
 
@@ -2208,7 +2394,7 @@ public func FfiConverterTypeContactRequestInfo_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeContactRequestInfo_lower(_ value: ContactRequestInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeContactRequestInfo_lower(_ value: ContactRequestInfo) -> RustBuffer {
     return FfiConverterTypeContactRequestInfo.lower(value)
 }
 
@@ -2273,7 +2459,7 @@ public func FfiConverterTypeDeviceInfo_lift(_ buf: RustBuffer) throws -> DeviceI
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDeviceInfo_lower(_ value: DeviceInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeDeviceInfo_lower(_ value: DeviceInfo) -> RustBuffer {
     return FfiConverterTypeDeviceInfo.lower(value)
 }
 
@@ -2334,7 +2520,7 @@ public func FfiConverterTypeMessageInfo_lift(_ buf: RustBuffer) throws -> Messag
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMessageInfo_lower(_ value: MessageInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeMessageInfo_lower(_ value: MessageInfo) -> RustBuffer {
     return FfiConverterTypeMessageInfo.lower(value)
 }
 
@@ -2403,7 +2589,7 @@ public func FfiConverterTypeProfileInfo_lift(_ buf: RustBuffer) throws -> Profil
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeProfileInfo_lower(_ value: ProfileInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeProfileInfo_lower(_ value: ProfileInfo) -> RustBuffer {
     return FfiConverterTypeProfileInfo.lower(value)
 }
 
@@ -2464,7 +2650,7 @@ public func FfiConverterTypeRecordInfo_lift(_ buf: RustBuffer) throws -> RecordI
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRecordInfo_lower(_ value: RecordInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeRecordInfo_lower(_ value: RecordInfo) -> RustBuffer {
     return FfiConverterTypeRecordInfo.lower(value)
 }
 
@@ -2521,7 +2707,7 @@ public func FfiConverterTypeSignIn_lift(_ buf: RustBuffer) throws -> SignIn {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSignIn_lower(_ value: SignIn) -> RustBuffer {
+@Sendable public func FfiConverterTypeSignIn_lower(_ value: SignIn) -> RustBuffer {
     return FfiConverterTypeSignIn.lower(value)
 }
 
@@ -2582,7 +2768,7 @@ public func FfiConverterTypeSyncItem_lift(_ buf: RustBuffer) throws -> SyncItem 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSyncItem_lower(_ value: SyncItem) -> RustBuffer {
+@Sendable public func FfiConverterTypeSyncItem_lower(_ value: SyncItem) -> RustBuffer {
     return FfiConverterTypeSyncItem.lower(value)
 }
 
@@ -2730,7 +2916,7 @@ public func FfiConverterTypeAzaError_lift(_ buf: RustBuffer) throws -> AzaError 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAzaError_lower(_ value: AzaError) -> RustBuffer {
+@Sendable public func FfiConverterTypeAzaError_lower(_ value: AzaError) -> RustBuffer {
     return FfiConverterTypeAzaError.lower(value)
 }
 
@@ -3081,175 +3267,187 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_aza_kit_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_aza_kit_checksum_func_verify_handle() != 16958) {
+    if (uniffi_aza_kit_checksum_func_verify_handle() != 9087) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_app() != 20655) {
+    if (uniffi_aza_kit_checksum_method_azaclient_app() != 47006) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_approve_url() != 31347) {
+    if (uniffi_aza_kit_checksum_method_azaclient_approve_url() != 61889) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_delete_message() != 24500) {
+    if (uniffi_aza_kit_checksum_method_azaclient_delete_message() != 13513) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_fingerprint() != 21315) {
+    if (uniffi_aza_kit_checksum_method_azaclient_fingerprint() != 51661) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_identity() != 31128) {
+    if (uniffi_aza_kit_checksum_method_azaclient_identity() != 47900) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_inbox() != 9478) {
+    if (uniffi_aza_kit_checksum_method_azaclient_inbox() != 43124) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_picture() != 40061) {
+    if (uniffi_aza_kit_checksum_method_azaclient_picture() != 1756) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_profile() != 54355) {
+    if (uniffi_aza_kit_checksum_method_azaclient_profile() != 12510) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_publish() != 11275) {
+    if (uniffi_aza_kit_checksum_method_azaclient_publish() != 27530) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_publish_key_packages() != 9986) {
+    if (uniffi_aza_kit_checksum_method_azaclient_publish_key_packages() != 63723) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_read_all() != 538) {
+    if (uniffi_aza_kit_checksum_method_azaclient_read_all() != 21742) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_read_changes() != 25834) {
+    if (uniffi_aza_kit_checksum_method_azaclient_read_changes() != 46900) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_receive() != 58705) {
+    if (uniffi_aza_kit_checksum_method_azaclient_receive() != 7277) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_records() != 21493) {
+    if (uniffi_aza_kit_checksum_method_azaclient_records() != 19846) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_refresh() != 1618) {
+    if (uniffi_aza_kit_checksum_method_azaclient_refresh() != 13804) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_register() != 9042) {
+    if (uniffi_aza_kit_checksum_method_azaclient_register() != 13873) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_save() != 15060) {
+    if (uniffi_aza_kit_checksum_method_azaclient_save() != 1800) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_send_contact_request() != 51759) {
+    if (uniffi_aza_kit_checksum_method_azaclient_send_contact_request() != 15214) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_sign_in() != 46847) {
+    if (uniffi_aza_kit_checksum_method_azaclient_sign_in() != 59437) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_write() != 30880) {
+    if (uniffi_aza_kit_checksum_method_azaclient_write() != 25651) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_accept_contact_request() != 35489) {
+    if (uniffi_aza_kit_checksum_method_azadevice_accept_contact_request() != 19833) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_approvals() != 23146) {
+    if (uniffi_aza_kit_checksum_method_azadevice_approvals() != 12048) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_approve_pairing() != 49726) {
+    if (uniffi_aza_kit_checksum_method_azadevice_approve_pairing() != 7691) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_approve_qr() != 5948) {
+    if (uniffi_aza_kit_checksum_method_azadevice_approve_qr() != 23312) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_approve_url() != 49735) {
+    if (uniffi_aza_kit_checksum_method_azadevice_approve_url() != 8209) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_backup_master() != 4758) {
+    if (uniffi_aza_kit_checksum_method_azadevice_backup_master() != 24811) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_contact_requests() != 43961) {
+    if (uniffi_aza_kit_checksum_method_azadevice_contact_requests() != 41267) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_describe_pairing() != 60698) {
+    if (uniffi_aza_kit_checksum_method_azadevice_describe_pairing() != 36750) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_describe_qr() != 48168) {
+    if (uniffi_aza_kit_checksum_method_azadevice_describe_qr() != 46143) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_describe_request() != 40673) {
+    if (uniffi_aza_kit_checksum_method_azadevice_describe_request() != 10103) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_device_id() != 48761) {
+    if (uniffi_aza_kit_checksum_method_azadevice_device_id() != 7989) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_devices() != 14101) {
+    if (uniffi_aza_kit_checksum_method_azadevice_devices() != 49765) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_forget_master() != 3700) {
+    if (uniffi_aza_kit_checksum_method_azadevice_forget_master() != 21704) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_holds_master() != 44899) {
+    if (uniffi_aza_kit_checksum_method_azadevice_holds_master() != 57791) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_identity() != 7005) {
+    if (uniffi_aza_kit_checksum_method_azadevice_identity() != 49134) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_open_master() != 38310) {
+    if (uniffi_aza_kit_checksum_method_azadevice_open_master() != 59853) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_picture() != 28278) {
+    if (uniffi_aza_kit_checksum_method_azadevice_picture() != 49938) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_profile() != 30092) {
+    if (uniffi_aza_kit_checksum_method_azadevice_profile() != 11022) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_refresh() != 8511) {
+    if (uniffi_aza_kit_checksum_method_azadevice_refresh() != 61695) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_remove_device() != 27296) {
+    if (uniffi_aza_kit_checksum_method_azadevice_remove_device() != 3049) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_revoke_client() != 25900) {
+    if (uniffi_aza_kit_checksum_method_azadevice_revoke_client() != 37418) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_save() != 16317) {
+    if (uniffi_aza_kit_checksum_method_azadevice_save() != 46548) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_set_handle() != 23489) {
+    if (uniffi_aza_kit_checksum_method_azadevice_set_handle() != 37867) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_set_name() != 3716) {
+    if (uniffi_aza_kit_checksum_method_azadevice_set_name() != 16547) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_set_picture() != 32450) {
+    if (uniffi_aza_kit_checksum_method_azadevice_set_picture() != 32005) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azadevice_sign_out() != 48319) {
+    if (uniffi_aza_kit_checksum_method_azadevice_sign_out() != 64078) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azapairing_finish() != 64264) {
+    if (uniffi_aza_kit_checksum_method_azajoined_confirm() != 44678) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azapairing_qr() != 56043) {
+    if (uniffi_aza_kit_checksum_method_azajoined_handle() != 17503) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_constructor_azaclient_load() != 58512) {
+    if (uniffi_aza_kit_checksum_method_azajoined_identity() != 15276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_constructor_azaclient_new() != 39351) {
+    if (uniffi_aza_kit_checksum_method_azajoined_name() != 38367) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_constructor_azadevice_create() != 50372) {
+    if (uniffi_aza_kit_checksum_method_azapairing_finish() != 10688) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_constructor_azadevice_load() != 61029) {
+    if (uniffi_aza_kit_checksum_method_azapairing_qr() != 65501) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_constructor_azadevice_restore() != 32862) {
+    if (uniffi_aza_kit_checksum_constructor_azaclient_load() != 19487) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_constructor_azapairing_start() != 30973) {
+    if (uniffi_aza_kit_checksum_constructor_azaclient_new() != 60850) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_constructor_azadevice_create() != 32015) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_constructor_azadevice_load() != 38184) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_constructor_azadevice_restore() != 27965) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_constructor_azapairing_start() != 45874) {
         return InitializationResult.apiChecksumMismatch
     }
 
