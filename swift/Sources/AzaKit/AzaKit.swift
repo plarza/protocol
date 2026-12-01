@@ -1916,8 +1916,9 @@ public func FfiConverterTypeAzaDevice_lift(_ handle: UInt64) throws -> AzaDevice
 
 
 /**
- * A machine that joined an identity, before the person confirms it's theirs. `handle` is set
- * only once its DNS record names the identity.
+ * A machine that joined an identity, before the person confirms it's theirs. `verified_handle`
+ * is set only once its DNS record names the identity. (Not `handle`: every Swift object of
+ * UniFFI's already has a `handle`.)
  */
 public protocol AzaJoinedProtocol: AnyObject, Sendable {
     
@@ -1926,16 +1927,17 @@ public protocol AzaJoinedProtocol: AnyObject, Sendable {
      */
     func confirm() throws  -> AzaDevice
     
-    func handle()  -> String?
-    
     func identity()  -> String
     
     func name()  -> String?
     
+    func verifiedHandle()  -> String?
+    
 }
 /**
- * A machine that joined an identity, before the person confirms it's theirs. `handle` is set
- * only once its DNS record names the identity.
+ * A machine that joined an identity, before the person confirms it's theirs. `verified_handle`
+ * is set only once its DNS record names the identity. (Not `handle`: every Swift object of
+ * UniFFI's already has a `handle`.)
  */
 open class AzaJoined: AzaJoinedProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -2002,15 +2004,6 @@ open func confirm()throws  -> AzaDevice  {
 })
 }
     
-open func handle() -> String?  {
-    return try!  FfiConverterOptionString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_aza_kit_fn_method_azajoined_handle(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
 open func identity() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2024,6 +2017,15 @@ open func name() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_aza_kit_fn_method_azajoined_name(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func verifiedHandle() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_aza_kit_fn_method_azajoined_verified_handle(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -3417,13 +3419,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_aza_kit_checksum_method_azajoined_confirm() != 44678) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azajoined_handle() != 17503) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_aza_kit_checksum_method_azajoined_identity() != 15276) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azajoined_name() != 38367) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_method_azajoined_verified_handle() != 20122) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azapairing_finish() != 10688) {
