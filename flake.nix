@@ -68,7 +68,10 @@
         default = aza-node;
       };
 
+      # What nixbot builds on every push (ci.aza.network): the node production runs, which the
+      # homelab pins once it has built, and the workspace's format, lints and tests.
       checks.${system} = {
+        inherit aza-node;
         fmt = craneLib.cargoFmt { inherit src; };
         clippy = craneLib.cargoClippy (
           workspace
