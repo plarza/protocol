@@ -26,6 +26,7 @@ sed -i '' -E \
 git add Package.swift swift/Sources/AzaKit/AzaKit.swift
 git commit -q -m "chore(swift): release AzaKit $VERSION"
 git tag $VERSION
-for remote in $(git remote); do git push -q $remote HEAD $VERSION; done
+# To main whichever branch or worktree this runs in: a release is of main.
+for remote in $(git remote); do git push -q $remote HEAD:main $VERSION; done
 gh release create $VERSION $WORK/$ZIP --repo plarza/protocol --title "AzaKit $VERSION" --notes "AzaKit $VERSION for iOS and macOS."
 echo "Released AzaKit $VERSION"
