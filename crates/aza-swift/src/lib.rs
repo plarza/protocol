@@ -589,8 +589,9 @@ impl AzaPairing {
     }
 }
 
-/// A machine that joined an identity, before the person confirms it's theirs. `handle` is set
-/// only once its DNS record names the identity.
+/// A machine that joined an identity, before the person confirms it's theirs. `verified_handle`
+/// is set only once its DNS record names the identity. (Not `handle`: every Swift object of
+/// UniFFI's already has a `handle`.)
 #[derive(uniffi::Object)]
 pub struct AzaJoined {
     identity: String,
@@ -609,7 +610,7 @@ impl AzaJoined {
         self.name.clone()
     }
 
-    pub fn handle(&self) -> Option<String> {
+    pub fn verified_handle(&self) -> Option<String> {
         self.handle.clone()
     }
 

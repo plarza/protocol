@@ -13,6 +13,8 @@ VERSION=${1:?usage: scripts/release-swift.sh <version>}
 ZIP=AzaKitFFI.xcframework.zip
 
 ./scripts/build-swift.sh
+# The bindings must compile as Swift: a Rust name can clash with one UniFFI's Swift already uses.
+swift build
 # Kept in swift/Generated, so a release whose push fails can be finished by hand.
 WORK=swift/Generated
 rm -f $WORK/$ZIP
