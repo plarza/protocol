@@ -47,9 +47,11 @@ func startNode() async throws -> (url: String, process: Process) {
 
     // Sync: write, conflict on a stale version, read back.
     try await coach.write(name: "workouts/2026-11-02", version: 1, data: Data("bench 3x5".utf8))
-    await #expect(throws: AzaError.self) {
+    let conflict = await #expect(throws: AzaError.self) {
         try await coach.write(name: "workouts/2026-11-02", version: 1, data: Data("rows".utf8))
     }
+    // An error reads as a sentence, for an app to show as it is.
+    #expect(conflict?.localizedDescription.hasPrefix("conflict: ") == true)
     let items = try await coach.readAll()
     #expect(items.map(\.name) == ["workouts/2026-11-02"])
     #expect(String(decoding: items[0].data, as: UTF8.self) == "bench 3x5")
@@ -64,4 +66,13 @@ func startNode() async throws -> (url: String, process: Process) {
     // Signing in to an app's server: a proof over its challenge.
     let signIn = try await coachAgain.signIn(challenge: Data(repeating: 7, count: 32))
     #expect(!signIn.certificate.isEmpty && !signIn.proof.isEmpty)
+}
+
+@Test func aNodeThatIsGoneSaysSo() async throws {
+    let (node, process) = try await startNode()
+    let phone = try await AzaDevice.create(node: node, label: "iPhone")
+    process.terminate()
+    process.waitUntilExit()
+    let error = await #expect(throws: AzaError.self) { try await phone.setName(name: "aiden") }
+    #expect(error?.localizedDescription.hasPrefix("can't reach the node: ") == true)
 }

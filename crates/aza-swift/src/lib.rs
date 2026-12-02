@@ -17,7 +17,9 @@ use tokio::sync::Mutex;
 
 uniffi::setup_scaffolding!("aza_kit");
 
+/// Its `Display` is exported, so in Swift an error's `localizedDescription` reads as a sentence.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi::export(Display)]
 pub enum AzaError {
     #[error("malformed: {message}")]
     Malformed { message: String },
@@ -28,9 +30,9 @@ pub enum AzaError {
     /// Someone else wrote first: read again, merge, and write the next version.
     #[error("conflict: {message}")]
     Conflict { message: String },
-    #[error("node error {status}: {message}")]
+    #[error("the node answered {status}{}", if message.is_empty() { String::new() } else { format!(": {message}") })]
     Node { status: u16, message: String },
-    #[error("network: {message}")]
+    #[error("can't reach the node: {message}")]
     Network { message: String },
     #[error("wrong password or damaged backup file")]
     BadPassword,
