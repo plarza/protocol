@@ -2775,6 +2775,9 @@ public func FfiConverterTypeSyncItem_lift(_ buf: RustBuffer) throws -> SyncItem 
 }
 
 
+/**
+ * Its `Display` is exported, so in Swift an error's `localizedDescription` reads as a sentence.
+ */
 public 
 enum AzaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
@@ -2802,6 +2805,17 @@ enum AzaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     
 
     
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_aza_kit_fn_method_azaerror_uniffi_trait_display(
+            FfiConverterTypeAzaError_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 
     
     public var errorDescription: String? {
