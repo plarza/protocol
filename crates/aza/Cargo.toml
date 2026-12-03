@@ -33,3 +33,7 @@ serde_json = { version = "1.0.154", optional = true }
 thiserror = "2.0.21"
 tokio = { workspace = true, optional = true, features = ["rt"] }
 url = "2.5.9"
+
+# In a browser, randomness comes from crypto.getRandomValues.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4.3", features = ["wasm_js"] }

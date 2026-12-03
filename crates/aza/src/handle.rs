@@ -29,9 +29,16 @@ pub fn parse_txt(txt: &str) -> Option<(Hash, String)> {
 }
 
 /// Looks up TXT records through a public DNS-over-HTTPS resolver.
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 pub trait Resolver: Send + Sync {
     fn txt(&self, name: &str) -> impl std::future::Future<Output = Result<Vec<String>>> + Send;
+}
+
+/// Looks up TXT records through a public DNS-over-HTTPS resolver. In a browser, futures run on
+/// the page's one thread, so they needn't be `Send`.
+#[cfg(all(feature = "client", target_arch = "wasm32"))]
+pub trait Resolver {
+    fn txt(&self, name: &str) -> impl std::future::Future<Output = Result<Vec<String>>>;
 }
 
 /// A DNS-over-HTTPS resolver speaking the JSON API, such as `https://cloudflare-dns.com/dns-query`.

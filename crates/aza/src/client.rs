@@ -258,6 +258,17 @@ impl Client {
         Ok(())
     }
 
+    /// Keeps a certificate without going to the node: for a client that only signs in (no sync
+    /// data), where the app's server checks the certificate against the log itself. A browser
+    /// can't reach nodes (they don't answer other sites' pages), so web apps sign in this way.
+    pub fn accept_certificate(&mut self, cert: Certificate) -> Result<()> {
+        if cert.client != self.key.public() || cert.app != self.app {
+            return Err(Error::Refused("certificate isn't for this client".into()));
+        }
+        self.certificate = Some(cert);
+        Ok(())
+    }
+
     /// Reads the identity's newest log from its home node.
     pub async fn refresh(&mut self) -> Result<&Identity> {
         let cert = self.cert()?.clone();

@@ -392,11 +392,12 @@ pub fn error_body(message: &str) -> Vec<u8> {
 #[cfg(feature = "client")]
 pub(crate) fn http() -> &'static reqwest::Client {
     static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .expect("the TLS backend loads")
+        let builder = reqwest::Client::builder();
+        // In a browser, fetch makes the connections and keeps its own time limits.
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder =
+            builder.connect_timeout(std::time::Duration::from_secs(10)).timeout(std::time::Duration::from_secs(60));
+        builder.build().expect("the TLS backend loads")
     });
     &HTTP
 }
