@@ -8,6 +8,11 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    forge = {
+      url = "git+https://git.aza.network/aza/forge";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.rust-overlay.follows = "rust-overlay";
+    };
   };
 
   outputs =
@@ -16,15 +21,16 @@
       nixpkgs,
       crane,
       rust-overlay,
+      forge,
     }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
-        overlays = [ rust-overlay.overlays.default ];
+        overlays = [ rust-overlay.overlays.default forge.overlays.toolchain ];
       };
       # The toolchain rust-toolchain.toml names.
-      craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml);
+      craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.forgeToolchain (p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml));
       src = craneLib.cleanCargoSource ./.;
       args = {
         pname = "aza-node";
