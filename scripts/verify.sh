@@ -11,6 +11,15 @@ checkout=$(cd "$(mktemp -d)" && pwd -P)/protocol
 git worktree add --detach --quiet "$checkout" "$revision"
 trap 'git -C "$root" worktree remove --force "$checkout"' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+# Verus: on PATH, or else the release vstd is pinned to (=0.0.0-2026-11-22-… is 0.2026.11.22.*),
+# where Sauron's verify installs it on this Mac.
+if ! command -v cargo-verus > /dev/null; then
+  day=$(sed -n 's/^vstd = "=0\.0\.0-\([0-9]*\)-\([0-9]*\)-\([0-9]*\)-.*/\1.\2.\3/p' "$root/Cargo.toml")
+  for dir in "$HOME"/.local/verus-0."$day".*; do
+    [[ -x $dir/cargo-verus ]] && PATH="$dir:$PATH"
+  done
+  command -v cargo-verus > /dev/null || { echo "no Verus $day: on PATH or in ~/.local/verus-0.$day.*" >&2; exit 1; }
+fi
 
 cd "$checkout"
 echo "Verifying ${revision::12}…"
