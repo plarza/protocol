@@ -1,6 +1,6 @@
 # aza identity
 
-This document specifies how accounts work across aza: one account that signs in to every aza app and to apps built by anyone else, without an accounts server. It describes only what is decided. The implementation in this repository is described at the end, under **Implementation**.
+This document specifies how accounts work across aza: one account that signs in to every aza app and to apps built by anyone else, without an accounts server. It describes only what is decided, and replaces the old whitepaper. Each change to it is read cold by someone new to it, and revised until they find nothing unclear. The implementation in this repository is described at the end, under **Implementation**.
 
 ## 1. Goals
 
