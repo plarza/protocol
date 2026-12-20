@@ -11,8 +11,8 @@ let ffi: Target = FileManager.default.fileExists(atPath: "\(Context.packageDirec
     ? .binaryTarget(name: "AzaKitFFI", path: local)
     : .binaryTarget(
         name: "AzaKitFFI",
-        url: "https://github.com/plarza/protocol/releases/download/0.5.2/AzaKitFFI.xcframework.zip",
-        checksum: "2b591fd5f7308b51b819917cb3d83c7382467d019de6fbd5c1a16dbcfac9fc4f"
+        url: "https://github.com/plarza/protocol/releases/download/0.5.3/AzaKitFFI.xcframework.zip",
+        checksum: "aaf49ebd4586e0eeea30cfb854b4b5deb59866777bf6c55d1d2f372a10dbfdb7"
     )
 
 let package = Package(

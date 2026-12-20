@@ -20,11 +20,13 @@ done
 
 # The bindings are generated from the Mac library.
 cargo build $FLAG -p aza-swift --lib --target aarch64-apple-darwin
-rm -rf $OUT && mkdir -p $OUT/headers
+# Xcode copies every static XCFramework's headers into a single include tree.
+# Scope the module map so it can coexist with another library's module.modulemap.
+rm -rf $OUT && mkdir -p $OUT/headers/aza_kitFFI
 cargo run -q -p aza-swift --bin uniffi-bindgen -- generate \
   --library $TARGET/aarch64-apple-darwin/$PROFILE/libaza_kit.dylib --language swift --out-dir $OUT/bindings
-mv $OUT/bindings/aza_kitFFI.h $OUT/headers/
-cat > $OUT/headers/module.modulemap <<'M'
+mv $OUT/bindings/aza_kitFFI.h $OUT/headers/aza_kitFFI/
+cat > $OUT/headers/aza_kitFFI/module.modulemap <<'M'
 module aza_kitFFI {
     header "aza_kitFFI.h"
     export *
