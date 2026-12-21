@@ -16,6 +16,26 @@ use crate::saved::{self, StorageKey};
 use crate::work::{MIN_WORK, work};
 use std::collections::{BTreeMap, HashMap};
 
+// This response comes from the app hosting the request, not the account node.
+fn check_qr_status(status: reqwest::StatusCode) -> Result<()> {
+    match status {
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => {
+            Err(Error::Refused("this sign-in code is no longer valid".into()))
+        }
+        s if s.is_success() => Ok(()),
+        _ => Err(Error::Refused(format!("the sign-in app answered {}", status.as_u16()))),
+    }
+}
+
+#[test]
+fn expired_qr_is_not_a_node_outage() {
+    use reqwest::StatusCode;
+    for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+        assert!(matches!(check_qr_status(status), Err(Error::Refused(m)) if m.contains("no longer valid")));
+    }
+    assert!(check_qr_status(StatusCode::OK).is_ok());
+}
+
 /// The most certificates the aza app keeps in effect per identity.
 pub const MAX_APPROVALS: usize = 64;
 /// Sync item names the aza app keeps under its own app ID.
@@ -1025,7 +1045,9 @@ impl AzaApp {
         if parsed.scheme() != "https" || !parsed.path().starts_with("/.well-known/aza/request/") {
             return Err(Error::Refused("request URL isn't an app's well-known request".into()));
         }
-        let bytes = crate::node::http().get(&url).send().await?.error_for_status()?.bytes().await?;
+        let response = crate::node::http().get(&url).send().await?;
+        check_qr_status(response.status())?;
+        let bytes = response.bytes().await?;
         if sha256(&bytes) != hash {
             return Err(Error::Refused("request doesn't match the QR code".into()));
         }
