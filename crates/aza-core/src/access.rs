@@ -24,6 +24,12 @@ pub enum Request {
     PutBlob,
     DeleteBlob,
     PutTag,
+    /// `POST journal` without a batch, `GET …/watch`, and reading chunks.
+    ReadJournal,
+    /// `POST journal` with a batch, `POST snapshots`, and storing, keeping and dropping chunks.
+    WriteJournal,
+    /// Moving a journal in pages, and writing it again under a new data secret.
+    MoveJournal,
 }
 
 /// What the node knows about whoever signed the request.
@@ -41,7 +47,7 @@ pub enum Who {
         revoked: bool,
         /// A certificate the node holds for it passes checks 1 to 3, names the identity in the
         /// path and the request's app, and has the scope the request needs: `read` for
-        /// `GET sync`, `write` for `PUT sync`, `publish` for records, `receive` for
+        /// `GET sync` and `ReadJournal`, `write` for `PUT sync` and `WriteJournal`, `publish` for records, `receive` for
         /// registrations, and `read` or `receive` for envelopes.
         scope: bool,
         /// It is registered under the tag in the path (a `receive` client whose certificate passes
@@ -63,7 +69,8 @@ pub open spec fn spec_allowed(r: Request, w: Who) -> bool {
             _ => current,
         },
         Who::Client { revoked, scope, registered, holder } => !revoked && match r {
-            Request::GetSync | Request::PutSync | Request::PutRecord | Request::PutRegistration => scope,
+            Request::GetSync | Request::PutSync | Request::PutRecord | Request::PutRegistration
+            | Request::ReadJournal | Request::WriteJournal => scope,
             Request::GetEnvelopes => holder && scope,
             Request::GetInbox | Request::DeleteInbox => holder && registered,
             Request::PostKeyPackages => registered,
@@ -84,7 +91,8 @@ pub fn allowed(r: &Request, w: &Who) -> (ok: bool)
             _ => *current,
         },
         Who::Client { revoked, scope, registered, holder } => !*revoked && match r {
-            Request::GetSync | Request::PutSync | Request::PutRecord | Request::PutRegistration => *scope,
+            Request::GetSync | Request::PutSync | Request::PutRecord | Request::PutRegistration
+            | Request::ReadJournal | Request::WriteJournal => *scope,
             Request::GetEnvelopes => *holder && *scope,
             Request::GetInbox | Request::DeleteInbox => *holder && *registered,
             Request::PostKeyPackages => *registered,

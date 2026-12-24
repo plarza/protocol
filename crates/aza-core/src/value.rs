@@ -36,7 +36,9 @@ impl std::fmt::Debug for Value {
 
 /// A map's entries in deterministic order, as the verified `sort::sort_entries` picks them.
 fn in_order(entries: Vec<(Value, Value)>) -> Vec<(Value, Value)> {
-    crate::sort::sort_entries(&entries).into_iter().map(|i| entries[i].clone()).collect()
+    let order = crate::sort::sort_entries(&entries);
+    let mut entries: Vec<Option<(Value, Value)>> = entries.into_iter().map(Some).collect();
+    order.into_iter().map(|i| entries[i].take().expect("each entry is placed once")).collect()
 }
 
 fn hex(b: &[u8]) -> String {
