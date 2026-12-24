@@ -3364,6 +3364,8 @@ enum AzaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     case BadPassword
     case Unreadable
     case NoIdentity
+    case Damaged(message: String
+    )
     case File(message: String
     )
 
@@ -3428,7 +3430,10 @@ public struct FfiConverterTypeAzaError: FfiConverterRustBuffer {
         case 7: return .BadPassword
         case 8: return .Unreadable
         case 9: return .NoIdentity
-        case 10: return .File(
+        case 10: return .Damaged(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 11: return .File(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -3486,8 +3491,13 @@ public struct FfiConverterTypeAzaError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(9))
         
         
-        case let .File(message):
+        case let .Damaged(message):
             writeInt(&buf, Int32(10))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .File(message):
+            writeInt(&buf, Int32(11))
             FfiConverterString.write(message, into: &buf)
             
         }
