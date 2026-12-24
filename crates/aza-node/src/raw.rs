@@ -51,9 +51,47 @@ pub fn map(mut entries: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     out
 }
 
+/// Whether CBOR holds at most `max` values, counted without decoding: a value takes far more
+/// memory than the byte it can be written in. What isn't CBOR is for the decoder to refuse.
+pub fn at_most(bytes: &[u8], max: usize) -> bool {
+    let (mut at, mut seen) = (0, 0);
+    while at < bytes.len() {
+        seen += 1;
+        if seen > max {
+            return false;
+        }
+        let (major, info) = (bytes[at] >> 5, bytes[at] & 31);
+        let len = match info {
+            24 => 1,
+            25 => 2,
+            26 => 4,
+            27 => 8,
+            _ => 0,
+        };
+        let Some(argument) = bytes.get(at + 1..at + 1 + len) else { return true };
+        let n = if len == 0 { u64::from(info) } else { argument.iter().fold(0, |n, b| n << 8 | u64::from(*b)) };
+        at += 1 + len;
+        // Strings are passed over; arrays and maps are followed by what they hold.
+        if major == 2 || major == 3 {
+            at = usize::try_from(n).ok().and_then(|n| at.checked_add(n)).unwrap_or(bytes.len());
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use aza::Value;
+
+    #[test]
+    fn values_are_counted_without_decoding() {
+        let v = Value::map([("a", Value::Array(vec![1u64.into(), "text".into()])), ("b", vec![0u8; 300].into())]);
+        let b = v.to_bytes();
+        // The map, two keys, the array, its two, and the bytes.
+        assert!(super::at_most(&b, 7) && !super::at_most(&b, 6));
+        assert!(super::at_most(&[0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 1));
+        assert!(!super::at_most(&[0; 100], 99));
+    }
 
     /// Byte for byte what the verified encoder makes.
     #[test]

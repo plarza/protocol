@@ -23,7 +23,17 @@ in
     maxTotal = lib.mkOption {
       type = lib.types.int;
       default = 5000000000;
-      description = "Bytes the node stores at most, for everyone.";
+      description = "Bytes of everything but files the node stores at most, for everyone.";
+    };
+    maxFiles = lib.mkOption {
+      type = lib.types.int;
+      default = 5000000000;
+      description = "Bytes of files (books, music) the node stores at most, for everyone.";
+    };
+    fileQuota = lib.mkOption {
+      type = lib.types.int;
+      default = 5000000000;
+      description = "Bytes of files the node stores at most for one account.";
     };
     slice = lib.mkOption {
       type = lib.types.str;
@@ -34,7 +44,7 @@ in
   config = lib.mkIf cfg.enable {
     systemd.services.aza-node = {
       description = "aza node";
-      after = [ "network-online.target" ];
+      after = [ "network-online.target" "time-sync.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
@@ -44,6 +54,8 @@ in
           "--listen 127.0.0.1:${toString cfg.port}"
           "--db /var/lib/aza-node/aza-node.db"
           "--max-total ${toString cfg.maxTotal}"
+          "--max-files ${toString cfg.maxFiles}"
+          "--file-quota ${toString cfg.fileQuota}"
         ];
         DynamicUser = true;
         StateDirectory = "aza-node";

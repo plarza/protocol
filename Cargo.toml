@@ -16,6 +16,7 @@ aza-node.workspace = true
 # The client library as last released, whose calls the node must go on answering as before
 # (tests/old_client.rs), and what the benchmark compares with.
 aza-old.workspace = true
+axum.workspace = true
 base64.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
@@ -39,6 +40,7 @@ license = "MIT OR Apache-2.0"
 aza-core = { path = "crates/aza-core" }
 aza = { path = "crates/aza" }
 aza-node = { path = "crates/aza-node" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 aza-old = { package = "aza", git = "https://github.com/plarza/protocol", rev = "8ee627d4a0727a30d034499ea93ba7ffecbb9da6", features = ["client"] }
 aza-node-old = { package = "aza-node", git = "https://github.com/plarza/protocol", rev = "8ee627d4a0727a30d034499ea93ba7ffecbb9da6" }
 # Verus's crates move together, at the release `cargo verus` runs (README, "Building").

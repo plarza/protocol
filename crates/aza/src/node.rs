@@ -15,6 +15,9 @@ use crate::profile::Profile;
 use crate::record::Record;
 
 pub const API: &str = "/aza/v1/";
+/// Names the hash of a signed request's body, in hex, so a node can tell who sends it before it
+/// takes any of it in.
+pub const BODY_HEADER: &str = "aza-body";
 
 /// Whether `s` is a node URL: `https` with a host, or `http` on a loopback host for local
 /// testing, with no path, query or fragment.
@@ -101,9 +104,14 @@ pub struct Auth {
 
 impl Auth {
     pub fn header(signer: &Signer, host: &str, method: &str, path: &str, body: &[u8]) -> String {
+        Auth::header_for(signer, host, method, path, sha256(body))
+    }
+
+    /// The same for a body with the hash `body`.
+    pub fn header_for(signer: &Signer, host: &str, method: &str, path: &str, body: Hash) -> String {
         let time = crate::change::now();
         let nonce = crypto::random::<16>();
-        let sig = signer.key.sign(&auth_message(host, method, path, time, &nonce, body));
+        let sig = signer.key.sign(&auth_message_for(host, method, path, time, &nonce, body));
         let v = Value::map([
             ("identity", signer.identity.into()),
             ("by", signer.by.into()),
@@ -451,7 +459,11 @@ impl NodeClient {
         let full = format!("{API}{path}");
         let mut req = http().request(method.clone(), format!("{}{full}", self.url));
         if let Some(s) = signer {
-            req = req.header("aza-auth", Auth::header(s, &self.host, method.as_str(), &full, &body));
+            // The hash beside the signature over it lets the node check that before it reads the
+            // body.
+            let hash = sha256(&body);
+            req = req.header("aza-auth", Auth::header_for(s, &self.host, method.as_str(), &full, hash));
+            req = req.header(BODY_HEADER, hex(&hash));
         }
         if !body.is_empty() {
             req = req.header("content-type", content_type).body(body);
@@ -539,7 +551,8 @@ impl NodeClient {
     /// The change log, or nothing if it is the one whose `log_digest` is `have`.
     pub async fn get_log_if_new(&self, identity: &Hash, have: &Hash) -> Result<Vec<Change>> {
         let path = format!("log/{}?have={}", hex(identity), hex(have));
-        Self::list(self.get(path, None).await?, |c| Change::from_value(c.clone()))
+        let v = self.get(path, None).await?.ok_or(Error::NoIdentity)?;
+        Self::list(Some(v), |c| Change::from_value(c.clone()))
     }
 
     pub async fn post_log(&self, identity: &Hash, changes: &[Change]) -> Result<()> {
@@ -558,7 +571,8 @@ impl NodeClient {
     }
 
     pub async fn post_import(&self, identity: &Hash, export: &Export, signer: &Signer) -> Result<()> {
-        self.send(reqwest::Method::POST, format!("import/{}", hex(identity)), export.to_value(), Some(signer)).await?;
+        let path = format!("import/{}?journals=1", hex(identity));
+        self.send(reqwest::Method::POST, path, export.to_value(), Some(signer)).await?;
         Ok(())
     }
 

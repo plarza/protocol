@@ -238,6 +238,16 @@ impl Identity {
         }
     }
 
+    /// The home node before the one it has now.
+    pub fn previous_home(&self) -> Option<String> {
+        let now = self.home();
+        let homes = self.reading_order().filter(|c| self.is_applied(&c.hash())).filter_map(|c| match &c.body {
+            Body::SetHome { node } => Some(node.clone()),
+            _ => None,
+        });
+        homes.filter(|h| Some(h) != now.as_ref()).last()
+    }
+
     pub fn home(&self) -> Option<String> {
         match &self.changes[self.reading().home?].body {
             Body::SetHome { node } => Some(node.clone()),

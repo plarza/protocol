@@ -11,7 +11,7 @@ pub(crate) mod client;
 #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 mod files;
 #[cfg(feature = "client")]
-pub use client::{Append, Appended, Cursor, Entry, Journal, Page, Snapshot, SnapshotOutcome, Tail, Watch};
+pub use client::{Append, Appended, Cursor, Entry, Gap, Journal, Page, Snapshot, SnapshotOutcome, Tail, Watch};
 
 /// The most bytes of a batch, a snapshot part or a chunk, before encryption.
 pub const MAX_PART: usize = 1 << 22;
@@ -20,17 +20,22 @@ pub const MAX_PAGE: u64 = 1 << 23;
 /// The most parts in a snapshot.
 pub const MAX_PARTS: usize = 1 << 12;
 /// The most hashes in one `POST chunks`.
-pub const MAX_HASHES: usize = 1 << 16;
+pub const MAX_HASHES: usize = 1 << 12;
 /// How often a watch says it is alive, in seconds.
 pub const WATCH_BEAT: u64 = 64;
 /// Bytes AES-256-GCM adds to what it encrypts.
 pub const SEAL_OVERHEAD: usize = 16;
+/// The status a node answers with when it isn't the identity's home and the request belongs there.
+pub const MOVED: u16 = 421;
 /// How far a stamp may be ahead of the node's clock, in milliseconds (section 3's 5 minutes).
 pub const STAMP_SKEW: u64 = 300_000;
 
-/// Names a run of a journal's history. A node starts every journal at zeros and picks a new one
-/// when it finds it has lost batches.
+/// Names a run of a node, and with it the positions that run gave out (`aza_core::journal::Era`).
+/// Positions given out before nodes named their runs are of the one that is all zeros.
 pub type Epoch = [u8; 16];
+/// The largest position, count or version a node takes from another: far more than any account
+/// comes to, and far from where the node's own numbers end.
+pub const MAX_COUNT: u64 = 1 << 53;
 
 pub(crate) fn hash_at(v: &Value, key: &str) -> Option<Hash> {
     v.get(key)?.as_hash()
@@ -263,10 +268,15 @@ pub fn seal_chunk(app_key: &Hash, data: &[u8]) -> (ChunkRef, Vec<u8>) {
 
 pub fn open_chunk(chunk: &ChunkRef, ciphertext: &[u8]) -> Result<Vec<u8>> {
     if sha256(ciphertext) != chunk.name {
-        return Err(Error::Refused("chunk doesn't match its name".into()));
+        return Err(Error::Damaged("chunk doesn't match its name".into()));
     }
     crypto::aes_decrypt(&chunk.key, &[0; 12], ciphertext, b"aza chunk v1")
-        .ok_or(Error::Refused("chunk doesn't decrypt".into()))
+        .ok_or(Error::Damaged("chunk doesn't decrypt".into()))
+}
+
+/// Whether `data` is what a chunk holds: the same bytes always seal to the same chunk.
+pub fn is_chunk(chunk: &ChunkRef, data: &[u8]) -> bool {
+    sha256(&crypto::aes_encrypt(&chunk.key, &[0; 12], data, b"aza chunk v1")) == chunk.name
 }
 
 /// A file kept as chunks: every one is `MAX_PART` bytes but the last. Holds the keys, so it only
@@ -325,6 +335,8 @@ pub struct SyncRequest {
     /// Digests of the change log and envelopes the client holds.
     pub log: Option<Hash>,
     pub envelopes: Option<Hash>,
+    /// The newest snapshot doesn't open: answer with the one before, if a snapshot is needed.
+    pub older: bool,
 }
 
 impl SyncRequest {
@@ -334,6 +346,7 @@ impl SyncRequest {
         m.extend(self.limit.map(|l| ("limit", l.into())));
         m.extend(self.log.map(|h| ("log", h.into())));
         m.extend(self.envelopes.map(|h| ("envelopes", h.into())));
+        m.extend(self.older.then(|| ("older", true.into())));
         Value::map(m)
     }
 
@@ -347,6 +360,7 @@ impl SyncRequest {
             limit: v.get("limit").map(|l| l.as_u64().ok_or_else(bad)).transpose()?,
             log: digest("log")?,
             envelopes: digest("envelopes")?,
+            older: v.get("older").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 }
@@ -437,7 +451,11 @@ impl Stored {
 /// The answer to a [`SyncRequest`].
 #[derive(Clone, Debug)]
 pub struct SyncReply {
+    /// The run `cursor` is from.
     pub epoch: Epoch,
+    /// The node doesn't know the position asked from: it lost what came after an older copy of
+    /// it, so this starts from the beginning.
+    pub rewound: bool,
     pub append: Option<Outcome>,
     /// The number of the last batch the node holds from this client.
     pub last: u64,
@@ -465,6 +483,7 @@ impl SyncReply {
         let list = |key: &str| v.get(key).map(|l| l.as_array().ok_or_else(bad)).transpose();
         Ok(SyncReply {
             epoch: epoch_at(v).ok_or_else(bad)?,
+            rewound: v.get("rewound").and_then(Value::as_bool).ok_or_else(bad)?,
             append: v.get("append").map(|a| Outcome::from_value(a).ok_or_else(bad)).transpose()?,
             last: int("last")?,
             snapshot: v.get("snapshot").map(Sealed::from_value).transpose()?,
@@ -582,20 +601,58 @@ pub struct Writer {
     pub seq: u64,
 }
 
+/// A run of a node and the first of an identity's positions it gave out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub epoch: Epoch,
+    pub first: u64,
+}
+
 /// Part of a journal exactly as a node holds it, old items included: for moving it to another
 /// node and for writing it again under a new data secret.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Portion {
-    pub epoch: Epoch,
     pub entries: Vec<Stored>,
-    /// These two and `dropped` are whole in the first portion, and empty after.
+    /// These four are whole in the first portion, and empty after.
     pub snapshots: Vec<Sealed>,
     pub writers: Vec<Writer>,
+    pub runs: Vec<Run>,
     pub dropped: u64,
-    /// The first portion of a journal, which replaces what the other node held of it.
+    /// The latest time of a batch the node took, in milliseconds.
+    pub latest: u64,
+    /// The first portion of a journal. The last, without `more`, puts all of them in place of
+    /// what the other node held of it.
     pub first: bool,
     pub cursor: u64,
     pub more: bool,
+}
+
+/// Whether positions rise from `from`, none past `MAX_COUNT`.
+fn rising(all: impl Iterator<Item = u64>, from: u64) -> bool {
+    let mut last = from;
+    all.into_iter().all(|n| n > std::mem::replace(&mut last, n) && n <= MAX_COUNT)
+}
+
+impl Portion {
+    /// Whether every number in it is in order and in reason, `after` being the cursor of the
+    /// portion before. Both nodes and devices check: the node it comes from may be hostile.
+    pub fn sound(&self, after: u64) -> bool {
+        let newest = self.snapshots.iter().map(|s| s.upto).max().unwrap_or(0);
+        self.first == (after == 0)
+            && self.cursor <= MAX_COUNT
+            && rising(self.entries.iter().map(Stored::seq), after)
+            && self.entries.last().is_none_or(|e| e.seq() <= self.cursor)
+            && (!self.more || self.cursor > after)
+            && rising(self.snapshots.iter().map(|s| s.upto), 0)
+            && self.runs.windows(2).all(|r| r[0].first < r[1].first)
+            && self.runs.iter().all(|r| r.first <= MAX_COUNT)
+            && self.writers.iter().all(|w| w.n <= MAX_COUNT && w.seq <= MAX_COUNT)
+            && self.dropped <= newest
+            && self.entries.iter().all(|e| match e {
+                Stored::Batch(_, b) => b.n <= MAX_COUNT,
+                Stored::Item(_, i) => i.version <= MAX_COUNT,
+            })
+    }
 }
 
 impl Portion {
@@ -603,12 +660,14 @@ impl Portion {
         let writer = |w: &Writer| {
             Value::map([("writer", w.writer.into()), ("n", w.n.into()), ("id", w.id.into()), ("seq", w.seq.into())])
         };
+        let run = |r: &Run| Value::map([("epoch", r.epoch.to_vec().into()), ("first", r.first.into())]);
         Value::map([
-            ("epoch", self.epoch.to_vec().into()),
             ("entries", Value::Array(self.entries.iter().map(Stored::to_value).collect())),
             ("snapshots", Value::Array(self.snapshots.iter().map(Sealed::to_value).collect())),
             ("writers", Value::Array(self.writers.iter().map(writer).collect())),
+            ("runs", Value::Array(self.runs.iter().map(run).collect())),
             ("dropped", self.dropped.into()),
+            ("latest", self.latest.into()),
             ("first", self.first.into()),
             ("cursor", self.cursor.into()),
             ("more", self.more.into()),
@@ -626,12 +685,14 @@ impl Portion {
                 seq: w.get("seq")?.as_u64()?,
             })
         };
+        let run = |r: &Value| Some(Run { epoch: epoch_at(r)?, first: r.get("first")?.as_u64()? });
         Ok(Portion {
-            epoch: epoch_at(v).ok_or_else(bad)?,
             entries: Stored::list(v.get("entries").ok_or_else(bad)?)?,
             snapshots: list("snapshots")?.iter().map(Sealed::from_value).collect::<Result<_>>()?,
             writers: list("writers")?.iter().map(|w| writer(w).ok_or_else(bad)).collect::<Result<_>>()?,
+            runs: list("runs")?.iter().map(|r| run(r).ok_or_else(bad)).collect::<Result<_>>()?,
             dropped: v.get("dropped").and_then(Value::as_u64).ok_or_else(bad)?,
+            latest: v.get("latest").and_then(Value::as_u64).ok_or_else(bad)?,
             first: v.get("first").and_then(Value::as_bool).ok_or_else(bad)?,
             cursor: v.get("cursor").and_then(Value::as_u64).ok_or_else(bad)?,
             more: v.get("more").and_then(Value::as_bool).ok_or_else(bad)?,

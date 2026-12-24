@@ -133,7 +133,8 @@ async fn writes_need_the_current_secret_and_the_next_version() {
     let c = client(&mut app, "notes.example", &[READ, WRITE]).await;
     let (app_id, c_node) = (app.identity, app.node().clone());
     write(&c, "batch", b"in the journal").await.unwrap();
-    let signer = c.signer().unwrap();
+    // As a device: once the app has a journal, its clients' items are refused.
+    let signer = Signer { identity: app.identity, by: app.device().id, key: app.device().key.clone() };
     let old_secret = app.data_secret(&app.log().current_secret()).await.unwrap();
     let seal = |version, secret, app_key: &Hash, data: &[u8]| {
         aza::data::SyncItem::seal(app_id, "notes.example", "n", version, secret, app_key, data)

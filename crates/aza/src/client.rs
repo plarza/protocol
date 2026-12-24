@@ -121,6 +121,8 @@ impl Client {
     fn plain(&self) -> Vec<u8> {
         let mut m: Vec<(&str, Value)> = vec![
             ("app", self.app.as_str().into()),
+            // Read by AzaKit 0.5, so that going back to an app with it doesn't lose the sign-in.
+            ("counter", 0u64.into()),
             ("key", self.key.secret().to_vec().into()),
             (
                 "sent",

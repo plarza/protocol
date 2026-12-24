@@ -42,6 +42,8 @@ pub enum AzaError {
     Unreadable,
     #[error("no identity")]
     NoIdentity,
+    #[error("damaged: {message}")]
+    Damaged { message: String },
     #[error("file: {message}")]
     File { message: String },
 }
@@ -62,6 +64,7 @@ impl From<aza::Error> for AzaError {
             E::Network(m) => AzaError::Network { message: m },
             E::BadPassword => AzaError::BadPassword,
             E::File(m) => AzaError::File { message: m },
+            E::Damaged(m) => AzaError::Damaged { message: m },
         }
     }
 }

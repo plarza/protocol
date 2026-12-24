@@ -3,14 +3,14 @@
 //! `aza_core::journal`.
 use super::*;
 use crate::raw;
-use crate::store::{JournalRow, WriterRow};
-use aza::aza_core::journal::{self as core, Append, Kept, RewriteFacts};
+use crate::store::{ChunkRow, JournalRow, Kind, WriterRow, incoming};
+use aza::aza_core::journal::{self as core, Append, Era, Kept, RewriteFacts};
 use aza::journal::{
-    ChunkInfo, KeepRequest, MAX_PAGE, MAX_PART, Outcome, Portion, Rewrite, SEAL_OVERHEAD, STAMP_SKEW, Sealed,
-    SnapshotRequest, Stored, SyncRequest, envelopes_digest, missing_value,
+    ChunkInfo, Epoch, KeepRequest, MAX_COUNT, MAX_PAGE, MAX_PART, Outcome, Portion, Rewrite, SEAL_OVERHEAD, STAMP_SKEW,
+    Sealed, SnapshotRequest, Stored, SyncRequest, envelopes_digest, missing_value,
 };
 
-/// How long a chunk nothing refers to is left for a snapshot to name, in seconds.
+/// How long a chunk nothing refers to is left for a record or a snapshot to name, in seconds.
 const CHUNK_GRACE: u64 = 1 << 17;
 
 fn kept(j: &JournalRow) -> Kept {
@@ -20,6 +20,20 @@ fn kept(j: &JournalRow) -> Kept {
 fn sound(j: &JournalRow) -> R<Kept> {
     let k = kept(j);
     if k.dropped <= k.newest && k.newest <= k.head { Ok(k) } else { Err(Fail::Internal("journal positions".into())) }
+}
+
+/// The runs an identity's positions are from, and the newest position.
+fn eras(s: &Db, id: &Hash) -> R<(Vec<Era>, u64)> {
+    let (eras, counter) = (s.eras(id)?, s.counter(id)?);
+    let rising = eras.windows(2).all(|e| e[0].first < e[1].first);
+    if !rising || eras.last().is_some_and(|e| e.first > counter) {
+        return Err(Fail::Internal("runs of positions".into()));
+    }
+    Ok((eras, counter))
+}
+
+fn id_of(epoch: &Epoch) -> u128 {
+    u128::from_be_bytes(*epoch)
 }
 
 fn too_large(what: &str) -> Fail {
@@ -83,7 +97,6 @@ impl Node {
             }
         };
         let mut answer = vec![
-            ("epoch", Value::from(j.epoch.to_vec()).to_bytes()),
             ("last", raw::uint(last.map_or(0, |w| w.n))),
             ("head", raw::uint(j.head)),
             ("base", raw::uint(j.newest)),
@@ -91,18 +104,26 @@ impl Node {
         ];
         let limit = body.limit.unwrap_or(MAX_PAGE).min(MAX_PAGE);
         let cutting = if limit == 0 {
+            answer.push(("epoch", Value::from(body.epoch.to_vec()).to_bytes()));
+            answer.push(("rewound", Value::from(false).to_bytes()));
             Cutting { entries: Vec::new(), cursor: body.since, more: false }
         } else {
-            let plan = core::plan(&sound(&j)?, body.since, body.epoch == j.epoch);
-            if plan.snapshot {
-                let snapshot = s.snapshot(j.id, j.newest)?;
+            let (eras, counter) = eras(s, id)?;
+            let known = body.since <= j.head && core::knows(&eras, counter, id_of(&body.epoch), body.since);
+            let plan = core::plan(&sound(&j)?, body.since, known, body.older);
+            if plan.snapshot > 0 {
+                let snapshot = s.snapshot(j.id, plan.snapshot)?;
                 answer.push(("snapshot", snapshot.ok_or_else(|| Fail::Internal("snapshot".into()))?));
             }
             let own = match outcome {
                 Some(Outcome::Stored(seq)) => Some(seq),
                 _ => None,
             };
-            entries(s, id, app, &j, plan.from, own, limit)?
+            let cutting = entries(s, id, app, &j, plan.from, own, limit)?;
+            let epoch = core::era_of(&eras, counter, cutting.cursor.min(counter)).to_be_bytes();
+            answer.push(("epoch", Value::from(epoch.to_vec()).to_bytes()));
+            answer.push(("rewound", Value::from(!known).to_bytes()));
+            cutting
         };
         let items = s.item_sizes(id, app, j.newest)?;
         answer.extend([
@@ -140,17 +161,15 @@ impl Node {
         match core::append(last.map_or(0, |w| w.n), b.n, same) {
             Append::Same => return Ok(Outcome::Stored(last.map_or(0, |w| w.seq))),
             Append::Position => return Ok(Outcome::Position),
-            Append::Rewound => {
-                // Everyone reads from the start again, and so finds what to send again.
-                s.set_epoch(s.journal_mut(id, app)?.id, &crypto::random())?;
-                return Ok(Outcome::Rewound);
-            }
+            // Everyone else learns of it from their own cursors.
+            Append::Rewound => return Ok(Outcome::Rewound),
             Append::Store => {}
         }
         if b.secret != identity.current_secret() {
             return Ok(Outcome::Secret);
         }
-        if b.time > aza::change::now_ms() + STAMP_SKEW {
+        let j = s.journal(id, app)?;
+        if !core::timely(b.time, aza::change::now_ms(), j.latest, STAMP_SKEW) {
             return Ok(Outcome::Clock);
         }
         let data = b.to_value().to_bytes();
@@ -158,7 +177,7 @@ impl Node {
             return Ok(Outcome::Full);
         }
         let j = s.journal_mut(id, app)?;
-        Ok(Outcome::Stored(s.add_batch(id, app, j.id, &b.writer, b.n, &b.id, &data)?))
+        Ok(Outcome::Stored(s.add_batch(id, app, j.id, &b.writer, b.n, &b.id, b.time, &data)?))
     }
 
     // Snapshots.
@@ -182,19 +201,28 @@ impl Node {
             return refused(Outcome::Secret);
         }
         let j = s.journal_mut(id, app)?;
-        let after = core::snapshot(&sound(&j)?, body.base, snapshot.upto).filter(|_| body.epoch == j.epoch);
-        let Some(after) = after else { return refused(Outcome::Position) };
+        let (eras, counter) = eras(s, id)?;
+        if !core::knows(&eras, counter, id_of(&body.epoch), snapshot.upto) {
+            return refused(Outcome::Position);
+        }
+        let data = snapshot.to_value().to_bytes();
+        let (used, size) = (s.usage(id)?, data.len() as u64);
+        // Out of room, the node lets go of all the snapshot covers at once, and takes it if that
+        // leaves the account no fuller than it was: this is how room is made.
+        let full = self.full(s)? || used + size > self.config.quota;
+        let Some(after) = core::snapshot(&sound(&j)?, body.base, snapshot.upto, full) else {
+            return refused(Outcome::Position);
+        };
         let mut missing = Vec::new();
         for name in &snapshot.chunks {
-            if s.chunk(j.id, name)?.is_none() {
+            if self.chunk_here(s, j.id, id, app, name)?.is_none() {
                 missing.push(*name);
             }
         }
         if !missing.is_empty() {
             return Ok(Reply::Value(missing_value(&missing)));
         }
-        let data = snapshot.to_value().to_bytes();
-        if s.usage(id)? + data.len() as u64 > self.config.quota {
+        if full && size > s.covered(j.id, snapshot.upto)? {
             return refused(Outcome::Full);
         }
         s.put_snapshot(j.id, snapshot.upto, &snapshot.chunks, &data)?;
@@ -203,12 +231,55 @@ impl Node {
         Ok(Reply::Value(missing_value(&[])))
     }
 
+    /// A chunk's row, if its bytes are on the disk too: the two come apart when one is put back
+    /// from a copy without the other.
+    fn chunk_here(&self, s: &Db, journal: i64, id: &Hash, app: &str, name: &Hash) -> R<Option<ChunkRow>> {
+        let row = s.chunk(journal, name)?;
+        Ok(row.filter(|c| chunks::has(&chunks::path(&self.store.files, id, app, name), c.size)))
+    }
+
     /// Drops the chunks nothing needs any more.
     fn sweep(&self, s: &Db, id: &Hash, app: &str, journal: i64) -> R<()> {
         let gone = s.sweep_chunks(journal, now().saturating_sub(CHUNK_GRACE))?;
         let files = &self.store.files;
         s.after.borrow_mut().unused.extend(gone.iter().map(|n| chunks::path(files, id, app, n)));
         Ok(())
+    }
+
+    /// Drops them in every journal, those nobody writes to any more included.
+    pub fn sweep_all(&self) {
+        let swept = self.writing(|s| {
+            for (journal, id, app) in s.unswept(now().saturating_sub(CHUNK_GRACE))? {
+                self.sweep(s, &id, &app, journal)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = swept {
+            eprintln!("aza node: {e:?}");
+        }
+    }
+
+    /// Whether an account and the node have room for `size` more bytes of a kind of chunk.
+    /// Files have limits of their own, so they never take room from anything else; a snapshot's
+    /// parts are what the account's small data comes to, twice at most.
+    fn room_for(&self, s: &Db, id: &Hash, kind: Kind, size: u64) -> R<bool> {
+        let mine = s.usages(id)?;
+        Ok(match kind {
+            Kind::Part => mine.parts + size <= 2 * self.config.quota && !self.full(s)?,
+            _ => {
+                let max = self.config.max_files.unwrap_or(u64::MAX);
+                mine.files + size <= self.config.file_quota && s.all_usages()?.files + size <= max
+            }
+        })
+    }
+
+    /// Refuses a client whose account's home is another node: what it stores here nobody would
+    /// find. A device stores here while moving.
+    fn at_home(&self, identity: &Identity, p: &Principal) -> R<()> {
+        match p {
+            Principal::Client { .. } if self.moved(identity) => Err(Fail::Moved),
+            _ => Ok(()),
+        }
     }
 
     // Chunks.
@@ -220,35 +291,43 @@ impl Node {
         if req.body.len() > MAX_PART + SEAL_OVERHEAD {
             return Err(too_large("a chunk"));
         }
-        let file = req.query.contains_key("file");
-        let check = |s: &Db, peek: bool| -> R<bool> {
+        let kind = if req.query.contains_key("file") { Kind::File } else { Kind::Part };
+        let path = chunks::path(&self.store.files, id, app, name);
+        // Whether these very bytes are on the disk already.
+        let check = |s: &Db, peek: bool| -> R<(ChunkRow, bool)> {
             let identity = self.identity(s, id)?;
             let scope = Self::journal_scope(app, WRITE);
-            self.permit_unless(s, Request::WriteJournal, req, &identity, scope, peek)?;
+            let p = self.permit_unless(s, Request::WriteJournal, req, &identity, scope, peek)?;
+            self.at_home(&identity, &p)?;
             if req.body_hash() != *name {
                 return Err(Fail::Bad("chunk doesn't match its name".into()));
             }
-            let there = s.chunk(s.journal(id, app)?.id, name)?.is_some();
-            if !there && (self.full(s)? || s.chunk_usage(id)? + size > self.config.file_quota) {
+            let held = s.chunk(s.journal(id, app)?.id, name)?;
+            // A snapshot's part that a file needs too is a file's; not the other way round.
+            let kind = if held.is_some_and(|c| c.kind == Kind::File) { Kind::File } else { kind };
+            let counted = held.is_some_and(|c| (c.kind == Kind::Part) == (kind == Kind::Part));
+            if !counted && !self.room_for(s, id, kind, size)? {
                 return Err(Fail::TooLarge("storage limit reached".into()));
             }
-            Ok(there)
+            let here = held.is_some() && chunks::holds(&path, &req.body);
+            Ok((ChunkRow { name: *name, size, kind }, here))
         };
-        let path = chunks::path(&self.store.files, id, app, name);
         let io = |e: std::io::Error| Fail::Internal(e.to_string());
-        let waiting = match self.reading(|s| check(s, true))? {
+        let waiting = match self.reading(|s| check(s, true))?.1 {
             true => None,
             false => Some(chunks::write(&path, &req.body).map_err(io)?),
         };
         let stored = self.writing(|s| {
-            let there = check(s, false)?;
-            if let Some(w) = waiting.as_ref().filter(|_| !there) {
-                std::fs::rename(w, &path).map_err(io)?;
-            } else if !there {
+            let (chunk, here) = check(s, false)?;
+            match &waiting {
+                Some(w) if !here => std::fs::rename(w, &path).map_err(io)?,
                 // Dropped between the two checks.
-                std::fs::rename(chunks::write(&path, &req.body).map_err(io)?, &path).map_err(io)?;
+                None if !here => {
+                    std::fs::rename(chunks::write(&path, &req.body).map_err(io)?, &path).map_err(io)?;
+                }
+                _ => {}
             }
-            s.put_chunk(s.journal_mut(id, app)?.id, name, size, file, now())?;
+            s.put_chunk(s.journal_mut(id, app)?.id, &chunk, now())?;
             Ok(Reply::Value(Value::null()))
         });
         if let Some(w) = waiting {
@@ -272,26 +351,37 @@ impl Node {
     pub(super) fn get_chunks(&self, s: &Db, id: &Hash, app: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         self.permit(s, Request::ReadJournal, req, &identity, Self::journal_scope(app, READ))?;
-        let all = s.chunks(s.journal(id, app)?.id)?.into_iter();
-        let all = all.map(|(name, size, file)| ChunkInfo { name, size, file }.to_value());
+        let files = &self.store.files;
+        let here = |c: &ChunkRow| chunks::has(&chunks::path(files, id, app, &c.name), c.size);
+        let all = s.chunks(s.journal(id, app)?.id)?.into_iter().filter(here);
+        let all = all.map(|c| ChunkInfo { name: c.name, size: c.size, file: c.kind == Kind::File }.to_value());
         Ok(Reply::Value(Value::Array(all.collect())))
     }
 
+    /// Notes which chunks files need and which they don't any more. Either way a chunk stays for
+    /// `CHUNK_GRACE` from now: another device may be about to name it.
     pub(super) fn post_chunks(&self, s: &Db, id: &Hash, app: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
-        self.permit(s, Request::WriteJournal, req, &identity, Self::journal_scope(app, WRITE))?;
+        let p = self.permit(s, Request::WriteJournal, req, &identity, Self::journal_scope(app, WRITE))?;
+        self.at_home(&identity, &p)?;
         let body = parsed(KeepRequest::from_value(&req.value()?))?;
-        let j = s.journal_mut(id, app)?;
+        let j = s.journal(id, app)?;
         for name in &body.drop {
-            s.keep_chunk(j.id, name, false)?;
+            if let Some(c) = s.chunk(j.id, name)?.filter(|c| c.kind == Kind::File) {
+                s.put_chunk(j.id, &ChunkRow { kind: Kind::Dropped, ..c }, now())?;
+            }
         }
         let mut missing = Vec::new();
         for name in &body.keep {
-            if !s.keep_chunk(j.id, name, true)? {
+            let Some(c) = self.chunk_here(s, j.id, id, app, name)? else {
                 missing.push(*name);
+                continue;
+            };
+            if c.kind == Kind::Part && !self.room_for(s, id, Kind::File, c.size)? {
+                return Err(Fail::TooLarge("storage limit reached".into()));
             }
+            s.put_chunk(j.id, &ChunkRow { kind: Kind::File, ..c }, now())?;
         }
-        self.sweep(s, id, app, j.id)?;
         Ok(Reply::Value(missing_value(&missing)))
     }
 
@@ -304,15 +394,22 @@ impl Node {
         let j = s.journal(id, app)?;
         let cutting = entries(s, id, app, &j, since.min(j.head), None, MAX_PAGE)?;
         let first = since == 0;
-        let (snapshots, writers) =
-            if first { (s.snapshots(j.id)?, s.writers_of(j.id)?) } else { (Vec::new(), Vec::new()) };
+        let (snapshots, writers, runs) = if first {
+            (s.snapshots(j.id)?, s.writers_of(j.id)?, s.runs(id)?)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let run = |(first, epoch): (u64, Epoch)| {
+            Value::map([("epoch", epoch.to_vec().into()), ("first", first.into())]).to_bytes()
+        };
         let writer = |(w, at): (Hash, WriterRow)| {
             Value::map([("writer", w.into()), ("n", at.n.into()), ("id", at.id.into()), ("seq", at.seq.into())])
                 .to_bytes()
         };
         Ok(Reply::Cbor(raw::map(vec![
-            ("epoch", Value::from(j.epoch.to_vec()).to_bytes()),
             ("entries", raw::array(&cutting.entries)),
+            ("runs", raw::array(&runs.into_iter().map(run).collect::<Vec<_>>())),
+            ("latest", raw::uint(if first { j.latest } else { 0 })),
             ("snapshots", raw::array(&snapshots)),
             ("writers", raw::array(&writers.into_iter().map(writer).collect::<Vec<_>>())),
             ("dropped", raw::uint(if first { j.dropped } else { 0 })),
@@ -322,8 +419,9 @@ impl Node {
         ])))
     }
 
-    /// Takes a portion of a journal from another node, positions and all. Never into the
-    /// identity's home, whose own journal it would replace.
+    /// Takes a portion of a journal from another node, positions and all. The portions gather
+    /// beside what this node holds of the journal, and take its place whole with the last, so a
+    /// move that stops halfway has changed nothing. Never into the identity's home.
     pub(super) fn post_portion(&self, s: &Db, id: &Hash, app: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         self.permit(s, Request::MoveJournal, req, &identity, Scope::default())?;
@@ -331,43 +429,52 @@ impl Node {
             return Err(forbidden("this node is the identity's home"));
         }
         let p = parsed(Portion::from_value(&req.value()?))?;
-        let mut j = s.journal_mut(id, app)?;
+        // Undone whole: part of a portion is no journal.
+        let undo = |e: Fail| Fail::Undo(Box::new(e));
+        let j = s.journal_mut(id, app)?;
+        let mut gathered = s.journal_mut(id, &incoming(app))?;
         if p.first {
-            s.clear_journal(j.id)?;
-            s.set_epoch(j.id, &p.epoch)?;
-            (j.newest, j.dropped) = (p.snapshots.iter().map(|x| x.upto).max().unwrap_or(0), p.dropped);
+            s.clear_journal(gathered.id)?;
+            gathered = JournalRow { id: gathered.id, dropped: p.dropped, latest: p.latest, ..Default::default() };
+            gathered.newest = p.snapshots.iter().map(|x| x.upto).max().unwrap_or(0);
+            s.set_runs(id, &p.runs.iter().map(|r| (r.first, r.epoch)).collect::<Vec<_>>())?;
+            s.raise(id, p.runs.last().map_or(0, |r| r.first))?;
+        }
+        if !p.sound(gathered.head) {
+            return Err(undo(bad("journal portion")));
         }
         for snapshot in &p.snapshots {
-            for name in &snapshot.chunks {
-                s.chunk(j.id, name)?
-                    .ok_or_else(|| Fail::Bad("chunks go before the snapshots that name them".into()))?;
-            }
-            s.put_snapshot(j.id, snapshot.upto, &snapshot.chunks, &snapshot.to_value().to_bytes())?;
+            s.put_snapshot(gathered.id, snapshot.upto, &snapshot.chunks, &snapshot.to_value().to_bytes())?;
         }
         for w in &p.writers {
-            s.put_writer(j.id, &w.writer, &WriterRow { n: w.n, id: w.id, seq: w.seq })?;
+            s.put_writer(gathered.id, &w.writer, &WriterRow { n: w.n, id: w.id, seq: w.seq })?;
         }
-        let mut head = p.cursor.max(j.newest);
         for e in &p.entries {
-            head = head.max(e.seq());
             match e {
-                Stored::Batch(seq, b) => s.put_batch(j.id, *seq, &b.to_value().to_bytes())?,
+                Stored::Batch(seq, b) => s.put_batch(gathered.id, *seq, &b.to_value().to_bytes())?,
                 Stored::Item(seq, i) if i.identity == *id && i.app == app => {
                     s.put_item_at(id, app, &i.name, i.version, &i.secret, &i.to_value().to_bytes(), *seq)?;
                 }
-                Stored::Item(..) => return Err(Fail::Bad("item doesn't match its path".into())),
+                Stored::Item(..) => return Err(undo(Fail::Bad("item doesn't match its path".into()))),
             }
         }
-        if j.dropped > j.newest || self.full(s)? || s.usage(id)? > self.config.quota {
-            // Undone whole: part of a portion is no journal.
-            return Err(Fail::Undo(Box::new(if j.dropped > j.newest {
-                bad("journal portion")
-            } else {
-                Fail::TooLarge("storage limit reached".into())
-            })));
-        }
-        s.settle(j.id, head, j.newest, j.dropped)?;
+        let head = p.cursor.max(gathered.newest);
+        // The next portion goes on from this one's cursor, which a snapshot may be past.
+        s.note_arrival(gathered.id, p.cursor, gathered.newest, gathered.dropped, gathered.latest)?;
         s.raise(id, head)?;
+        // What the arriving journal is going to replace doesn't count beside it.
+        let replaced = s.covered(j.id, MAX_COUNT + 1)?;
+        if self.full(s)? || s.usage(id)?.saturating_sub(replaced) > self.config.quota {
+            return Err(undo(Fail::TooLarge("storage limit reached".into())));
+        }
+        if !p.more {
+            for name in s.snapshot_names(gathered.id)? {
+                self.chunk_here(s, j.id, id, app, &name)?
+                    .ok_or_else(|| undo(Fail::Bad("chunks go before the snapshots that name them".into())))?;
+            }
+            s.replace_journal(gathered.id, j.id)?;
+            s.settle(j.id, head, gathered.newest, gathered.dropped)?;
+        }
         Ok(Reply::Value(Value::null()))
     }
 
@@ -418,11 +525,13 @@ impl Node {
         Ok(Reply::Value(Value::null()))
     }
 
-    /// Checks whoever asks to watch a journal, and gives its newest position.
-    pub(super) fn permit_watch(&self, id: &Hash, app: &str, req: &Req) -> R<u64> {
+    /// Checks whoever asks to watch a journal, and gives its newest position. To `peek` is to
+    /// check again.
+    pub(super) fn permit_watch(&self, id: &Hash, app: &str, req: &Req, peek: bool) -> R<u64> {
         self.reading(|s| {
             let identity = self.identity(s, id)?;
-            self.permit(s, Request::ReadJournal, req, &identity, Self::journal_scope(app, READ))?;
+            let scope = Self::journal_scope(app, READ);
+            self.permit_unless(s, Request::ReadJournal, req, &identity, scope, peek)?;
             Ok(s.journal(id, app)?.head)
         })
     }

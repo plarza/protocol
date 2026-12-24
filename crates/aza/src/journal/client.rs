@@ -14,7 +14,7 @@ pub(super) const AT_ONCE: usize = 4;
 /// A snapshot whose parts come to less than this holds them itself.
 const INLINE: usize = 1 << 16;
 /// How often one call starts over because the account changed under it.
-const TRIES: usize = 8;
+pub(super) const TRIES: usize = 8;
 
 /// What a client's calls share: its keys, and the change log and envelopes as last read.
 pub(crate) struct Shared {
@@ -77,7 +77,10 @@ impl Shared {
     /// Takes in what a node said is new. True if the identity's home is now another node, so the
     /// request has to be made again there.
     fn absorb(&self, asked: &NodeClient, reply: &mut SyncReply) -> Result<bool> {
-        self.state().offset = Some(reply.time as i64 - local_ms() as i64);
+        // A request is only answered if both clocks are within 5 minutes of each other, so a node
+        // that says otherwise is wrong or worse, and this machine's clock is the better one.
+        let offset = (reply.time as i64).wrapping_sub(local_ms() as i64);
+        self.state().offset = Some(if offset.unsigned_abs() <= STAMP_SKEW { offset } else { 0 });
         if let Some(changes) = reply.log.take() {
             // With the changes already known, so a node can't take any back.
             let known = self.log().map(|l| l.changes().to_vec()).unwrap_or_default();
@@ -120,6 +123,11 @@ impl Shared {
 
 fn local_ms() -> u64 {
     crate::change::now_ms()
+}
+
+/// Whether a node refused because the identity's home is another one now.
+pub(super) fn moved<T>(r: &Result<T>) -> bool {
+    matches!(r, Err(Error::Node { status: MOVED, .. }))
 }
 
 /// Runs heavy work off the async threads.
@@ -179,7 +187,8 @@ pub enum Appended {
     Position { last: u64 },
     /// The node lost batches from this client: `last` is the last it holds.
     Rewound { last: u64 },
-    /// `time` is more than 5 minutes ahead of the node, whose clock says `now`.
+    /// `time` is more than 5 minutes ahead of the node, whose clock says `now`, and later than
+    /// any the journal holds. Stamps the merge rule makes from what was read and `now` are taken.
     Clock { now: u64 },
     /// The identity's storage is full.
     Full,
@@ -206,6 +215,32 @@ pub struct Page {
     pub base: u64,
     /// What was stored since that snapshot.
     pub tail: Tail,
+    /// Batches missing among these: a node that is damaged or withholds them.
+    pub gaps: Vec<Gap>,
+}
+
+/// A writer's batches from `after` to `next`, neither included, that should be in a page and
+/// aren't; if `next` isn't past `after`, they are out of order. Only what one page shows: whoever
+/// keeps each writer's last `n` can see the same from page to page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gap {
+    pub writer: Hash,
+    pub after: u64,
+    pub next: u64,
+}
+
+/// The gaps among a page's batches. Read from the start without a snapshot, a writer's first is 1.
+fn gaps(entries: &[Entry], whole: bool) -> Vec<Gap> {
+    let mut last: HashMap<Hash, u64> = HashMap::new();
+    let mut out = Vec::new();
+    for e in entries {
+        let Entry::Batch { writer, n, .. } = e else { continue };
+        let after = last.insert(*writer, *n).or(whole.then_some(0));
+        if let Some(after) = after.filter(|a| *n != a + 1) {
+            out.push(Gap { writer: *writer, after, next: *n });
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +305,8 @@ impl Journal {
         u64::from_be_bytes(by[..8].try_into().expect("8 of 32 bytes"))
     }
 
-    /// Milliseconds since 1970 by the node's clock, or this machine's until a node has answered.
+    /// Milliseconds since 1970 by the node's clock, or this machine's until a node has answered
+    /// or if the node's is more than 5 minutes from it.
     pub fn now(&self) -> u64 {
         let offset = self.shared.state().offset.unwrap_or(0);
         local_ms().saturating_add_signed(offset)
@@ -292,7 +328,7 @@ impl Journal {
     }
 
     /// Reads only the change log and envelopes, where they are new.
-    async fn catch_up(&self) -> Result<()> {
+    pub(super) async fn catch_up(&self) -> Result<()> {
         for _ in 0..TRIES {
             let node = self.shared.node();
             let request = SyncRequest { limit: Some(0), ..self.request(&Cursor::START) };
@@ -321,7 +357,7 @@ impl Journal {
             return Err(Error::Refused("a batch is at most 4 MiB".into()));
         }
         let mut id = None;
-        let mut gone = None;
+        let (mut gone, mut older) = (None, false);
         for _ in 0..TRIES {
             let sealing = match &append {
                 None => None,
@@ -335,6 +371,7 @@ impl Journal {
                 let by = self.shared.signer.by;
                 request.append = Some(Batch::seal(self.place(), by, a.n, id, time, secret, &key, a.data));
             }
+            request.older = older;
             let node = self.shared.node();
             let mut reply = self.ask(&node, request).await?;
             let moved = self.shared.absorb(&node, &mut reply)?;
@@ -342,8 +379,12 @@ impl Journal {
                 continue;
             }
             match self.page(cursor, reply).await {
-                // A newer snapshot replaced the one this answer named: ask again.
-                Err(Error::NotFound(what)) if gone.is_none() => gone = Some(what),
+                // A newer snapshot replaced the one this answer named, or part of it is lost: ask
+                // again, and then for the one before.
+                Err(Error::Damaged(what)) if !older => {
+                    older = gone.is_some();
+                    gone = Some(what);
+                }
                 page => return page,
             }
         }
@@ -355,7 +396,8 @@ impl Journal {
             None => None,
             Some(s) => Some(self.open_snapshot(s).await?),
         };
-        let rewound = cursor.seq > 0 && (reply.epoch != cursor.epoch || cursor.seq > reply.head);
+        let rewound = cursor.seq > 0 && reply.rewound;
+        let whole = snapshot.is_none() && (cursor.seq == 0 || rewound);
         let append = reply.append.map(|o| match o {
             Outcome::Stored(seq) => Appended::Stored { seq },
             Outcome::Rewound => Appended::Rewound { last: reply.last },
@@ -375,13 +417,14 @@ impl Journal {
             }
         }
         let (stored, shared) = (reply.entries, self.shared.clone());
-        let entries = blocking(move || {
+        let entries: Vec<Entry> = blocking(move || {
             let at = Place { identity: shared.signer.identity, app: &shared.app };
             stored.into_iter().map(|e| open_entry(at, &keys, e)).collect()
         })
         .await;
         Ok(Page {
             snapshot,
+            gaps: gaps(&entries, whole),
             entries,
             cursor: Cursor { epoch: reply.epoch, seq: reply.cursor },
             more: reply.more,
@@ -398,8 +441,9 @@ impl Journal {
 
     async fn open_snapshot(&self, s: Sealed) -> Result<Snapshot> {
         let key = self.shared.app_key(&s.secret)?;
-        let contents = s.open(self.place(), &key).ok_or(Error::Refused("snapshot doesn't decrypt".into()))?;
-        let bad = || Error::Malformed("snapshot");
+        let damaged = |what: &str| Error::Damaged(format!("snapshot: {what}"));
+        let contents = s.open(self.place(), &key).ok_or_else(|| damaged("it doesn't decrypt"))?;
+        let bad = || damaged("malformed");
         let v = Value::from_bytes(&contents).ok_or_else(bad)?;
         let parts = v.as_array().ok_or_else(bad)?;
         let parts = if s.chunks.is_empty() {
@@ -412,7 +456,10 @@ impl Journal {
             let chunks = s.chunks.iter().zip(keys).map(|(name, key)| ChunkRef { name: *name, key });
             // Made here, not inside the stream: a closure held across an await isn't `Send` enough.
             let gets: Vec<_> = chunks.map(|c| self.get_chunk(c)).collect();
-            stream::iter(gets).buffered(AT_ONCE).try_collect().await?
+            stream::iter(gets).buffered(AT_ONCE).try_collect().await.map_err(|e| match e {
+                Error::NotFound(_) | Error::Damaged(_) => damaged("part of it is lost"),
+                e => e,
+            })?
         };
         Ok(Snapshot { upto: s.upto, parts })
     }
@@ -450,7 +497,12 @@ impl Journal {
                 let names = &request.snapshot.chunks;
                 let needed = (0..parts.len()).filter(|&i| missing.contains(&names[i]));
                 let puts: Vec<_> = needed.map(|i| self.put_part(&node, parts.clone(), i, key)).collect();
-                stream::iter(puts).buffer_unordered(AT_ONCE).try_collect::<()>().await?;
+                let sent = stream::iter(puts).buffer_unordered(AT_ONCE).try_collect::<()>().await;
+                if moved(&sent) {
+                    self.catch_up().await?;
+                    continue;
+                }
+                sent?;
                 stored = node.post_snapshot(self.place(), &request, &self.shared.signer).await?;
             }
             match stored {
@@ -473,7 +525,17 @@ impl Journal {
     }
 
     pub(super) async fn get_chunk(&self, chunk: ChunkRef) -> Result<Vec<u8>> {
-        let ciphertext = self.shared.node().get_chunk(self.place(), &chunk.name, &self.shared.signer).await?;
+        let node = self.shared.node();
+        let mut got = node.get_chunk(self.place(), &chunk.name, &self.shared.signer).await;
+        if let Err(Error::NotFound(_)) = got {
+            // It may be at a home this hasn't heard of.
+            self.catch_up().await?;
+            let home = self.shared.node();
+            if home.url != node.url {
+                got = home.get_chunk(self.place(), &chunk.name, &self.shared.signer).await;
+            }
+        }
+        let ciphertext = got?;
         blocking(move || open_chunk(&chunk, &ciphertext)).await
     }
 

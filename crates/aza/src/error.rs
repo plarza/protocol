@@ -18,6 +18,9 @@ pub enum Error {
     Node { status: u16, message: String },
     #[error("network: {0}")]
     Network(String),
+    /// What a node sent isn't what was stored: its disk is damaged, or worse.
+    #[error("damaged: {0}")]
+    Damaged(String),
     #[error("file: {0}")]
     File(String),
     #[error("wrong password or damaged backup file")]

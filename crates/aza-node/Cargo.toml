@@ -7,8 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
+axum.workspace = true
 aza.workspace = true
 futures-util.workspace = true
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+aza = { workspace = true, features = ["client"] }
+reqwest.workspace = true

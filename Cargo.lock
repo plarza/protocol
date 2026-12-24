@@ -318,6 +318,7 @@ dependencies = [
  "axum",
  "aza 0.1.0",
  "futures-util",
+ "reqwest",
  "rusqlite",
  "tokio",
 ]
@@ -347,6 +348,7 @@ dependencies = [
 name = "aza-tests"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "aza 0.1.0",
  "aza 0.1.0 (git+https://github.com/plarza/protocol?rev=8ee627d4a0727a30d034499ea93ba7ffecbb9da6)",
  "aza-node 0.1.0",

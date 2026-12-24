@@ -5,6 +5,7 @@
 //! A request that writes runs alone, in one transaction, so what a handler checks is still true
 //! when it writes. One that only reads runs beside it, on the database as it was at one moment.
 mod chunks;
+mod intake;
 mod journal;
 mod raw;
 pub mod store;
@@ -12,7 +13,7 @@ mod watch;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use aza::Value;
 use aza::aza_core::access::{Request, Who};
@@ -22,7 +23,7 @@ use aza::change::{Body, Change};
 use aza::crypto::{self, Hash, sha256};
 use aza::data::{Envelope, SyncItem};
 use aza::identity::Identity;
-use aza::journal::{SyncRequest, log_digest};
+use aza::journal::{MOVED, SyncRequest, log_digest};
 use aza::message::{InboxItem, KeyPackage};
 use aza::node::{Auth, Export, Inbox, PairingKeys, TagBinding, decode_name, error_body, parse_hex32};
 use aza::profile::Profile;
@@ -39,10 +40,14 @@ pub fn now() -> u64 {
 pub const MAX_INBOX_ITEM: usize = 1 << 20;
 /// How many identities' logs the node keeps read in memory.
 const CACHED_LOGS: usize = 1024;
+/// How many changes those may come to.
+const CACHED_CHANGES: u64 = 1 << 13;
 /// How many certificates it remembers having checked.
 const CACHED_CERTS: usize = 1 << 14;
 /// How often nonces are saved when nothing else is, in seconds.
 const SAVE_NONCES: u64 = 64;
+/// How many times that it is between looks for chunks nothing needs.
+const SWEEP_EVERY: u64 = 64;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -57,9 +62,11 @@ pub struct Config {
     pub quota: u64,
     /// Bytes of inbox items per identity, which strangers write.
     pub inbox_quota: u64,
-    /// Bytes of chunks (section 9) per identity: files and snapshots.
+    /// Bytes of files' chunks (section 9) per identity.
     pub file_quota: u64,
-    /// The most bytes the whole database and all chunks may take: past it the node refuses anything that
+    /// The most bytes of files' chunks for everyone. Files that reach it stop only files.
+    pub max_files: Option<u64>,
+    /// The most bytes the whole database and all snapshots' chunks may take: past it the node refuses anything that
     /// stores more, from anyone, except changes to logs it holds, so a device can always be
     /// signed out. It keeps serving reads and deletes.
     pub max_total: Option<u64>,
@@ -74,6 +81,7 @@ impl Config {
             quota: 100_000_000,
             inbox_quota: 100_000_000,
             file_quota: 1 << 33,
+            max_files: None,
             max_total: None,
         }
     }
@@ -88,7 +96,8 @@ pub struct Node {
     /// is beside the answer.
     certs: Mutex<HashMap<Hash, (Hash, bool)>>,
     nonces: Mutex<Nonces>,
-    watches: watch::Watches,
+    watches: Arc<watch::Watches>,
+    pools: intake::Pools,
 }
 
 /// An identity's change log, read.
@@ -154,6 +163,10 @@ pub enum Fail {
     Undo(Box<Fail>),
     /// The request turned out to write: it is run again where it can.
     Writes,
+    /// The identity's home is another node.
+    Moved,
+    /// There was no room for it in memory for a while.
+    Busy,
 }
 
 type R<T> = Result<T, Fail>;
@@ -220,6 +233,7 @@ struct Req {
     body_hash: OnceLock<Hash>,
     /// Whether the signature is valid for a key, worked out before the database is held.
     verified: OnceLock<(Vec<u8>, bool)>,
+    intake: intake::Intake,
 }
 
 impl Req {
@@ -234,7 +248,16 @@ impl Req {
         }
     }
 
+    /// Whether its signature is known to be good. Whose it is, and what they may do, is for
+    /// `permit`.
+    fn is_signed(&self) -> bool {
+        self.verified.get().is_some_and(|(_, ok)| *ok)
+    }
+
     fn value(&self) -> R<Value> {
+        if !raw::at_most(&self.body, intake::items(&self.intake, self.is_signed())) {
+            return Err(bad("CBOR body"));
+        }
         Value::from_bytes(&self.body).ok_or_else(|| bad("CBOR body"))
     }
 
@@ -297,6 +320,7 @@ impl Node {
             certs: Default::default(),
             nonces: Mutex::new(Nonces { used, ..Default::default() }),
             watches: Default::default(),
+            pools: Default::default(),
         };
         chunks::sweep(&node.store.files);
         Ok(Arc::new(node))
@@ -310,7 +334,7 @@ impl Node {
     fn full(&self, s: &Db) -> R<bool> {
         Ok(match self.config.max_total {
             None => false,
-            Some(max) => s.size()? + s.all_chunks()? >= max,
+            Some(max) => s.size()? + s.all_usages()?.parts >= max,
         })
     }
 
@@ -332,12 +356,15 @@ impl Node {
         let log = Arc::new(Identity::read(*id, parse_all(s.changes(id)?, Change::from_value))?);
         let held = Arc::new(Held { count, digest: log_digest(log.changes()), log });
         let mut logs = self.logs.lock().unwrap();
-        if logs.len() >= CACHED_LOGS
+        logs.remove(id);
+        while (logs.len() >= CACHED_LOGS || logs.values().map(|h| h.count).sum::<u64>() + count > CACHED_CHANGES)
             && let Some(old) = logs.keys().next().copied()
         {
             logs.remove(&old);
         }
-        logs.insert(*id, held.clone());
+        if count <= CACHED_CHANGES {
+            logs.insert(*id, held.clone());
+        }
         Ok(held)
     }
 
@@ -362,6 +389,9 @@ impl Node {
     /// must have signed is settled for good by the ID the header names: both kinds are hashes.
     fn verify_early(&self, req: &Req) {
         let Some(a) = req.auth.as_deref().and_then(|h| Auth::parse(h).ok()) else { return };
+        if a.time.abs_diff(now()) > CLOCK_SKEW {
+            return;
+        }
         let key = self.reading(|s| {
             let identity = self.identity(s, &a.identity)?;
             if let Some(device) = identity.device(&a.by) {
@@ -552,11 +582,25 @@ impl Node {
         }
     }
 
+    /// Lets a request in before its body is read: its header is signed, now, by a device or client
+    /// the node knows, over the hash the request says its body has.
+    fn admit(&self, req: &Req) -> R<()> {
+        self.verify_early(req);
+        if req.is_signed() {
+            return Ok(());
+        }
+        let missing = if req.auth.is_none() { "aza-auth header required" } else { "aza-auth signature" };
+        Err(Fail::Unauthorized(missing.into()))
+    }
+
     fn dispatch(&self, req: Req) -> R<Reply> {
         let segs: Vec<&str> = req.segs.iter().map(String::as_str).collect();
+        // Before the database is held, and before the body is decoded.
+        if req.verified.get().is_none() {
+            self.verify_early(&req);
+        }
         let journal = match (&req.method, segs.as_slice()) {
             (&Method::PUT, ["chunks", id, app, name]) => {
-                self.verify_early(&req);
                 return self.put_chunk(&hex_seg(id)?, &app_seg(app)?, &hex_seg(name)?, &req);
             }
             (&Method::POST, ["journal", _, _]) => Some(parsed(SyncRequest::from_value(&req.value()?))?),
@@ -573,7 +617,6 @@ impl Node {
                 result => return result,
             }
         }
-        self.verify_early(&req);
         self.writing(|s| self.route(s, &req, journal.as_ref()))
     }
 
@@ -584,7 +627,10 @@ impl Node {
         }
         let to_held_log = matches!((&req.method, segs.as_slice()), (&Method::POST, ["log", id])
             if parse_hex32(id).is_some_and(|id| s.change_count(&id).is_ok_and(|n| n > 0)));
-        if matches!(req.method, Method::POST | Method::PUT) && !to_held_log && self.full(s)? {
+        // These look for room themselves, or make it.
+        let makes_room = matches!(segs.first(), Some(&("chunks" | "snapshots")));
+        let stores = matches!(req.method, Method::POST | Method::PUT) && !to_held_log && !makes_room;
+        if stores && self.full(s)? {
             return Err(Fail::TooLarge("this node is full".into()));
         }
         match (req.method.clone(), segs.as_slice()) {
@@ -854,10 +900,18 @@ impl Node {
         for (tag, c) in &export.registrations {
             s.put_registration(id, tag, &c.client_fp(), &c.to_bytes())?;
         }
+        // An import that is part of a move may come twice, whole.
+        let again = req.query.contains_key("journals");
         for (inbox, item) in &export.inbox {
+            if again && s.has_inbox(id, &inbox.segment(), &item.to, &item.hash())? {
+                continue;
+            }
             s.add_inbox(id, &inbox.segment(), &item.to, &item.hash(), &item.to_value().to_bytes())?;
         }
         for (tag, client, k) in &export.key_packages {
+            if again && s.has_key_package(id, tag, client, &k.to_value().to_bytes())? {
+                continue;
+            }
             s.add_key_package(id, tag, client, &k.to_value().to_bytes())?;
         }
         Ok(Value::null().into())
@@ -865,7 +919,13 @@ impl Node {
 
     fn put_sync(&self, s: &Db, id: &Hash, app: &str, name: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
-        self.permit(s, Request::PutSync, req, &identity, Scope { app: Some((app, WRITE)), ..Default::default() })?;
+        let p =
+            self.permit(s, Request::PutSync, req, &identity, Scope { app: Some((app, WRITE)), ..Default::default() })?;
+        // An item says no time, so in a journal it would lose to any change there, however old.
+        // The older version of the app that sent it keeps it instead, and imports it when updated.
+        if matches!(p, Principal::Client { .. }) && s.is_written(&s.journal(id, app)?)? {
+            return Err(Fail::Conflict("updated on another device: update this one".into()));
+        }
         let name = decode_name(name).ok_or_else(|| bad("item name"))?;
         let item = parsed(SyncItem::from_value(&req.value()?))?;
         if item.identity != *id || item.app != app || item.name != name {
@@ -1115,10 +1175,16 @@ fn current_profiles(s: &Db, identity: &Identity) -> R<Vec<Profile>> {
 }
 
 fn respond(result: R<Reply>) -> Response {
+    let (status, kind, body) = encode(result);
+    (status, [("content-type", kind)], body).into_response()
+}
+
+/// An answer's status, content type and bytes.
+fn encode(result: R<Reply>) -> (StatusCode, &'static str, Vec<u8>) {
     let (status, body) = match result {
         Ok(Reply::Value(v)) => (StatusCode::OK, v.to_bytes()),
         Ok(Reply::Cbor(b)) => (StatusCode::OK, b),
-        Ok(Reply::Octets(b)) => return ([("content-type", "application/octet-stream")], b).into_response(),
+        Ok(Reply::Octets(b)) => return (StatusCode::OK, "application/octet-stream", b),
         Err(f) => {
             let (status, msg) = match f {
                 Fail::Bad(m) => (StatusCode::BAD_REQUEST, m),
@@ -1132,52 +1198,140 @@ fn respond(result: R<Reply>) -> Response {
                     eprintln!("aza node: {m}");
                     (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
                 }
+                Fail::Moved => {
+                    (StatusCode::from_u16(MOVED).expect("a status"), "the identity's home is another node".into())
+                }
+                Fail::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy: try again".into()),
                 Fail::Undo(_) | Fail::Writes => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),
             };
             (status, error_body(&msg))
         }
     };
-    (status, [("content-type", "application/cbor")], body).into_response()
+    (status, "application/cbor", body)
 }
 
-async fn handle(State(node): State<Arc<Node>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(rest) = uri.path().strip_prefix(aza::node::API) else { return respond(Err(Fail::NotFound)) };
+async fn handle(State(node): State<Arc<Node>>, request: axum::extract::Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let Some(rest) = parts.uri.path().strip_prefix(aza::node::API) else { return respond(Err(Fail::NotFound)) };
+    let segs: Vec<String> = rest.split('/').map(str::to_string).collect();
+    let intake = intake::intake(&parts.method, &segs.iter().map(String::as_str).collect::<Vec<_>>());
+    let header = |name: &str| parts.headers.get(name).and_then(|h| h.to_str().ok());
     let req = Req {
-        method,
-        segs: rest.split('/').map(str::to_string).collect(),
-        path: uri.path_and_query().map_or_else(|| uri.path().to_string(), |p| p.as_str().to_string()),
-        query: uri
+        intake,
+        path: parts.uri.path_and_query().map_or_else(|| parts.uri.path().to_string(), |p| p.as_str().to_string()),
+        query: parts
+            .uri
             .query()
             .unwrap_or("")
             .split('&')
             .filter_map(|kv| kv.split_once('='))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        auth: headers.get("aza-auth").and_then(|h| h.to_str().ok()).map(str::to_string),
-        body,
+        auth: header("aza-auth").map(str::to_string),
+        body: Bytes::new(),
         body_hash: OnceLock::new(),
         verified: OnceLock::new(),
+        method: parts.method.clone(),
+        segs,
     };
     if let (&Method::GET, ["journal", _, _, "watch"]) =
         (&req.method, req.segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice())
     {
         return watch_journal(node, req).await;
     }
-    let result = tokio::task::spawn_blocking(move || node.dispatch(req))
-        .await
-        .unwrap_or_else(|e| Err(Fail::Internal(e.to_string())));
-    respond(result)
+    let named = header(aza::node::BODY_HEADER).and_then(parse_hex32);
+    let size = header("content-length").and_then(|l| l.parse::<usize>().ok());
+    match answer(node, req, named, size, body).await {
+        Ok(response) => response,
+        Err(e) => respond(Err(e)),
+    }
+}
+
+/// Takes in a request's body, no more of it than whoever sends it has earned, and answers.
+async fn answer(
+    node: Arc<Node>,
+    mut req: Req,
+    named: Option<Hash>,
+    size: Option<usize>,
+    body: axum::body::Body,
+) -> R<Response> {
+    let failed = |e: tokio::task::JoinError| Fail::Internal(e.to_string());
+    let too_large = || Fail::TooLarge("the request is too large".into());
+    let max = req.intake.max_body;
+    if size.is_some_and(|s| s > max) {
+        return Err(too_large());
+    }
+    if let Some(hash) = named {
+        let _ = req.body_hash.set(hash);
+        let at = node.clone();
+        let (admitted, back) = tokio::task::spawn_blocking(move || (at.admit(&req), req)).await.map_err(failed)?;
+        req = back;
+        if req.intake.signed {
+            admitted?;
+        }
+    } else if req.intake.signed {
+        return Err(Fail::Unauthorized("aza-auth and aza-body headers required".into()));
+    }
+    let (body, room) = {
+        let room = node.pools.body(req.is_signed(), size.unwrap_or(max)).await.ok_or(Fail::Busy)?;
+        // A body with neither length nor hash has the most to come.
+        let read = tokio::time::timeout(intake::PATIENCE, axum::body::to_bytes(body, max)).await;
+        (read.map_err(|_| Fail::Busy)?.map_err(|_| too_large())?, room)
+    };
+    if let Some(hash) = named
+        && sha256(&body) != hash
+    {
+        // Nobody signed this. What comes before the header existed is answered as it always was.
+        if req.intake.signed {
+            return Err(Fail::Unauthorized("the body isn't the one aza-body names".into()));
+        }
+        (req.body_hash, req.verified) = Default::default();
+    }
+    req.body = body;
+    let turn = node.pools.turn(req.intake.whole).await.ok_or(Fail::Busy)?;
+    let at = node.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let result = at.dispatch(req);
+        drop(room);
+        result
+    });
+    let (status, kind, bytes) = encode(result.await.unwrap_or_else(|e| Err(failed(e))));
+    let kind = [("content-type", kind)];
+    if bytes.len() <= intake::LARGE_ANSWER {
+        return Ok((status, kind, bytes).into_response());
+    }
+    let room = node.pools.answer(bytes.len()).await.ok_or(Fail::Busy)?;
+    drop(turn);
+    let length = bytes.len();
+    // Handed over a piece at a time, so whoever stops reading doesn't keep it here.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(1);
+    tokio::spawn(async move {
+        let _room = room;
+        let mut bytes = Bytes::from(bytes);
+        while !bytes.is_empty() {
+            let piece = bytes.split_to(bytes.len().min(intake::LARGE_ANSWER));
+            if !matches!(tokio::time::timeout(intake::PATIENCE, tx.send(Ok(piece))).await, Ok(Ok(()))) {
+                return;
+            }
+        }
+    });
+    let pieces = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|p| (p, rx)) });
+    let body = axum::body::Body::from_stream(pieces);
+    Ok((status, kind, [("content-length", length.to_string())], body).into_response())
 }
 
 /// `GET journal/{identity}/{app}/watch`.
 async fn watch_journal(node: Arc<Node>, req: Req) -> Response {
     let open = move || {
         let (id, app) = (hex_seg(&req.segs[1])?, app_seg(&req.segs[2])?);
-        // Listening first, so nothing falls between the position read and the first news.
-        let news = node.watches.open(&id, &app);
-        let head = node.permit_watch(&id, &app, &req)?;
-        let news = news.ok_or_else(|| Fail::TooLarge("too many watches".into()))?;
-        Ok(watch::body(news, head, req.since()?))
+        let since = req.since()?;
+        // Who may watch comes first: only for them is anything kept.
+        node.permit_watch(&id, &app, &req, false)?;
+        let watch = node.watches.open(&id, &app).ok_or_else(|| Fail::TooLarge("too many watches".into()))?;
+        // And again now that it listens, so nothing falls between: no news, and no change to who
+        // may watch.
+        let head = node.permit_watch(&id, &app, &req, true)?;
+        Ok(watch::body(watch, head, since))
     };
     match tokio::task::spawn_blocking(open).await {
         Ok(Ok(body)) => ([("content-type", "text/event-stream"), ("cache-control", "no-store")], body).into_response(),
@@ -1196,11 +1350,7 @@ async fn healthz(State(node): State<Arc<Node>>) -> StatusCode {
 
 /// The node's HTTP routes: the node API, and `/healthz` for health checks.
 pub fn router(node: Arc<Node>) -> axum::Router {
-    axum::Router::new()
-        .route("/healthz", axum::routing::get(healthz))
-        .fallback(handle)
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
-        .with_state(node)
+    axum::Router::new().route("/healthz", axum::routing::get(healthz)).fallback(handle).with_state(node)
 }
 
 /// Serves a node on a listener until the process ends.
@@ -1218,10 +1368,18 @@ pub async fn serve_until(
     let saving = node.clone();
     tokio::spawn(async move {
         let mut each = tokio::time::interval(std::time::Duration::from_secs(SAVE_NONCES));
+        let mut ticks = 0u64;
         loop {
             each.tick().await;
-            let node = saving.clone();
-            let _ = tokio::task::spawn_blocking(move || node.flush()).await;
+            let (node, sweep) = (saving.clone(), ticks.is_multiple_of(SWEEP_EVERY));
+            ticks += 1;
+            let _ = tokio::task::spawn_blocking(move || {
+                node.flush();
+                if sweep {
+                    node.sweep_all();
+                }
+            })
+            .await;
         }
     });
     tokio::select! {
@@ -1230,5 +1388,30 @@ pub async fn serve_until(
             node.flush();
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing is kept for whoever hasn't shown they may watch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strangers_watches_leave_nothing_behind() {
+        let node = Node::new(Config::new("http://127.0.0.1:1")).unwrap();
+        for i in 0..1000u32 {
+            let id = aza::node::hex(&sha256(&i.to_be_bytes()));
+            let uri = format!("/aza/v1/journal/{id}/a.example/watch");
+            let request = axum::http::Request::get(uri).body(axum::body::Body::empty()).unwrap();
+            assert_eq!(handle(State(node.clone()), request).await.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(node.watches.held(), 0);
+        // Nor once one is over.
+        let watch = node.watches.open(&[1; 32], "a.example").unwrap();
+        let second = node.watches.open(&[1; 32], "a.example").unwrap();
+        drop(watch);
+        assert_eq!(node.watches.held(), 1);
+        drop(second);
+        assert_eq!(node.watches.held(), 0);
     }
 }

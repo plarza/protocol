@@ -125,3 +125,60 @@ pub async fn read(c: &Client) -> aza::Result<BTreeMap<String, Vec<u8>>> {
 pub fn short(h: &Hash) -> String {
     h[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Stands between clients and a node, whose URL it takes, and can cut everything off after a
+/// request of a test's choosing was answered: as if the app were stopped right there.
+pub struct Gate {
+    pub url: String,
+    after: std::sync::Arc<Mutex<Option<(String, String)>>>,
+    shut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Gate {
+    /// A new node behind a new gate.
+    pub async fn node() -> Gate {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (front, back) =
+            tokio::join!(tokio::net::TcpListener::bind("127.0.0.1:0"), tokio::net::TcpListener::bind("127.0.0.1:0"));
+        let (front, back) = (front.unwrap(), back.unwrap());
+        let url = format!("http://{}", front.local_addr().unwrap());
+        let to = format!("http://{}", back.local_addr().unwrap());
+        tokio::spawn(aza_node::serve(Config::new(&url), back));
+        let gate = Gate { url, after: Default::default(), shut: Default::default() };
+        let (after, shut) = (gate.after.clone(), gate.shut.clone());
+        let pass = move |request: axum::extract::Request| {
+            let (to, after, shut) = (to.clone(), after.clone(), shut.clone());
+            async move {
+                if shut.load(SeqCst) {
+                    return (axum::http::StatusCode::BAD_GATEWAY, Vec::new());
+                }
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 25).await.unwrap();
+                let url = format!("{to}{}", parts.uri.path_and_query().unwrap());
+                let mut ask = reqwest::Client::new().request(parts.method.clone(), url).body(body);
+                for (k, v) in parts.headers.iter().filter(|(k, _)| k.as_str().starts_with("aza-")) {
+                    ask = ask.header(k, v);
+                }
+                let got = ask.send().await.unwrap();
+                let last = after.lock().unwrap().clone();
+                if last.is_some_and(|(m, p)| parts.method == m.as_str() && parts.uri.path().contains(&p)) {
+                    shut.store(true, SeqCst);
+                }
+                (got.status(), got.bytes().await.unwrap().to_vec())
+            }
+        };
+        let app = axum::Router::new().fallback(pass);
+        tokio::spawn(async move { axum::serve(front, app).await });
+        gate
+    }
+
+    /// Shuts once a request with this method and part of a path has been answered.
+    pub fn shut_after(&self, method: &str, path: &str) {
+        *self.after.lock().unwrap() = Some((method.into(), path.into()));
+    }
+
+    pub fn open(&self) {
+        *self.after.lock().unwrap() = None;
+        self.shut.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}

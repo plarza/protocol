@@ -1,5 +1,5 @@
 //! Files kept as chunks beside a journal.
-use super::client::{AT_ONCE, blocking};
+use super::client::{AT_ONCE, TRIES, blocking, moved};
 use super::*;
 use futures_util::StreamExt;
 use futures_util::stream::{self, TryStreamExt};
@@ -16,6 +16,29 @@ fn read_part(file: &mut impl Read) -> Result<Vec<u8>> {
     let mut part = Vec::new();
     file.take(MAX_PART as u64).read_to_end(&mut part).map_err(io)?;
     Ok(part)
+}
+
+/// A chunk and its ciphertext.
+type SealedChunk = (ChunkRef, Vec<u8>);
+
+/// The next few chunks of a file, sealed, and how many bytes they hold.
+fn read_window(from: &mut (impl Read + Seek), first: bool, key: &Hash) -> Result<(Vec<SealedChunk>, usize)> {
+    if first {
+        from.seek(SeekFrom::Start(0)).map_err(io)?;
+    }
+    let (mut sealed, mut read) = (Vec::new(), 0);
+    while sealed.len() < AT_ONCE {
+        let part = read_part(from)?;
+        if part.is_empty() {
+            break;
+        }
+        read += part.len();
+        sealed.push(seal_chunk(key, &part));
+        if part.len() < MAX_PART {
+            break;
+        }
+    }
+    Ok((sealed, read))
 }
 
 /// Where a download is kept until it is whole: named by the file it is of, so what is there
@@ -39,32 +62,43 @@ impl Journal {
         self.put(std::io::Cursor::new(data.to_vec())).await
     }
 
-    async fn put(&self, source: impl Read + Send + 'static) -> Result<FileRef> {
+    async fn put(&self, source: impl Read + Seek + Send + 'static) -> Result<FileRef> {
+        let mut source = source;
+        for _ in 0..TRIES {
+            let (back, stored) = self.put_once(source).await;
+            // The identity moved to another node while this went on: all of it goes there.
+            if !moved(&stored) {
+                return stored;
+            }
+            source = back.ok_or(Error::Refused("the file can't be read again".into()))?;
+            self.catch_up().await?;
+        }
+        Err(Error::Refused("too many moves between home nodes".into()))
+    }
+
+    /// Sends a file from its start to the home node as it is known now, and gives the source back.
+    async fn put_once<S: Read + Seek + Send + 'static>(&self, source: S) -> (Option<S>, Result<FileRef>) {
+        let mut source = Some(source);
+        let stored = self.put_windows(&mut source).await;
+        (source, stored)
+    }
+
+    async fn put_windows<S: Read + Seek + Send + 'static>(&self, source: &mut Option<S>) -> Result<FileRef> {
         let (_, key) = self.current().await?;
         let (node, signer) = (self.shared.node(), &self.shared.signer);
-        let mut source = source;
         let (mut size, mut all) = (0u64, Vec::new());
         loop {
             // A window of the file at a time, so memory doesn't grow with it.
-            let (sealed, read, rest) = blocking(move || {
-                let (mut sealed, mut read) = (Vec::new(), 0);
-                while sealed.len() < AT_ONCE {
-                    let part = read_part(&mut source)?;
-                    if part.is_empty() {
-                        break;
-                    }
-                    read += part.len();
-                    sealed.push(seal_chunk(&key, &part));
-                    if part.len() < MAX_PART {
-                        break;
-                    }
-                }
-                Ok::<_, Error>((sealed, read, source))
+            let mut from = source.take().ok_or(Error::Refused("the file can't be read again".into()))?;
+            let first = all.is_empty();
+            let (from, window) = blocking(move || {
+                let window = read_window(&mut from, first, &key);
+                (from, window)
             })
-            .await?;
-            source = rest;
+            .await;
+            *source = Some(from);
+            let (sealed, read) = window?;
             size += read as u64;
-            let last = read < AT_ONCE * MAX_PART;
             all.extend(sealed.iter().map(|(c, _)| *c));
             // One chunk is sent without asking first.
             let missing = match sealed.as_slice() {
@@ -81,7 +115,7 @@ impl Journal {
                 async move { node.put_chunk(at, &c.name, ciphertext, true, signer).await }
             });
             stream::iter(puts.collect::<Vec<_>>()).buffer_unordered(AT_ONCE).try_collect::<()>().await?;
-            if last {
+            if read < AT_ONCE * MAX_PART {
                 return FileRef::new(size, all);
             }
         }
@@ -91,13 +125,26 @@ impl Journal {
     /// again: it goes on from the last whole chunk.
     pub async fn get_file(&self, file: &FileRef, to: &Path) -> Result<()> {
         let part = partial(to, file);
-        let path = part.clone();
+        let (path, chunks) = (part.clone(), file.chunks.clone());
+        // What an earlier try left, as far as it is what the file holds: after a power cut the
+        // length can be there without the bytes.
         let (mut out, have) = blocking(move || {
-            let mut out = File::options().create(true).truncate(false).write(true).open(path)?;
-            let have = out.metadata()?.len() / MAX_PART as u64;
-            out.set_len(have * MAX_PART as u64)?;
+            let mut out = File::options().create(true).truncate(false).read(true).write(true).open(path)?;
+            let mut have = 0;
+            for chunk in &chunks {
+                let mut bytes = Vec::new();
+                (&mut out).take(MAX_PART as u64).read_to_end(&mut bytes)?;
+                if !is_chunk(chunk, &bytes) {
+                    break;
+                }
+                have += 1;
+            }
+            let end = have as u64 * MAX_PART as u64;
+            if out.metadata()?.len() > end {
+                out.set_len(end)?;
+            }
             out.seek(SeekFrom::End(0))?;
-            Ok((out, have as usize))
+            Ok((out, have))
         })
         .await
         .map_err(io)?;
@@ -136,20 +183,50 @@ impl Journal {
         bytes.get(start..start + (end - offset) as usize).map(<[u8]>::to_vec).ok_or(Error::Malformed("file reference"))
     }
 
-    /// Deletes files' chunks from the node. Files with the same bytes share chunks: drop one only
-    /// when nothing refers to those bytes any more.
+    /// Tells the node nothing here needs these files any more. Files with the same bytes share
+    /// chunks: drop one only when no record names those bytes. The chunks stay 36 hours, for a
+    /// device whose record of the same file is still on its way.
     pub async fn drop_files(&self, files: &[FileRef]) -> Result<()> {
         let names: Vec<Hash> = files.iter().flat_map(|f| f.chunks.iter().map(|c| c.name)).collect();
+        self.drop_chunks(&names).await
+    }
+
+    /// `drop_files` by the names of chunks, for files that share some.
+    pub async fn drop_chunks(&self, names: &[Hash]) -> Result<()> {
         for drop in names.chunks(MAX_HASHES) {
-            let request = KeepRequest { keep: Vec::new(), drop: drop.to_vec() };
-            self.shared.node().post_chunks(self.place(), &request, &self.shared.signer).await?;
+            self.ask_chunks(KeepRequest { keep: Vec::new(), drop: drop.to_vec() }).await?;
         }
         Ok(())
     }
 
-    /// The chunks the node keeps for files, by name and size: any that no file the app knows of
-    /// names can be dropped.
+    /// Keeps files that another device may have dropped, without sending them: for a record just
+    /// read that names a file this device thought gone. False if the node lacks any of it: put it
+    /// again.
+    pub async fn keep_files(&self, files: &[FileRef]) -> Result<bool> {
+        let names: Vec<Hash> = files.iter().flat_map(|f| f.chunks.iter().map(|c| c.name)).collect();
+        let mut all = true;
+        for keep in names.chunks(MAX_HASHES) {
+            all &= self.ask_chunks(KeepRequest { keep: keep.to_vec(), drop: Vec::new() }).await?.is_empty();
+        }
+        Ok(all)
+    }
+
+    async fn ask_chunks(&self, request: KeepRequest) -> Result<Vec<Hash>> {
+        for _ in 0..TRIES {
+            let missing = self.shared.node().post_chunks(self.place(), &request, &self.shared.signer).await;
+            if !moved(&missing) {
+                return missing;
+            }
+            self.catch_up().await?;
+        }
+        Err(Error::Refused("too many moves between home nodes".into()))
+    }
+
+    /// The chunks the home node has on its disk for files, by name and size: any that no file the
+    /// app knows of names can be dropped, and any file with one that isn't here is to be put again.
     pub async fn files(&self) -> Result<Vec<(Hash, u64)>> {
+        // Asked of the home as it is now, not as it was when this last heard.
+        self.catch_up().await?;
         let all = self.shared.node().get_chunks(self.place(), &self.shared.signer).await?;
         Ok(all.into_iter().filter(|c| c.file).map(|c| (c.name, c.size)).collect())
     }

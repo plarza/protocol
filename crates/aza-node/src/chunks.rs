@@ -10,6 +10,16 @@ pub fn path(files: &Path, identity: &Hash, app: &str, name: &Hash) -> PathBuf {
     files.join(hex(identity)).join(app).join(hex(name))
 }
 
+/// Whether a chunk's file is there and has its size.
+pub fn has(path: &Path, size: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+}
+
+/// Whether it holds exactly these bytes: a damaged one is written again.
+pub fn holds(path: &Path, data: &[u8]) -> bool {
+    has(path, data.len() as u64) && std::fs::read(path).is_ok_and(|d| d == data)
+}
+
 /// Writes a chunk's bytes where they wait for the database to take the chunk.
 pub fn write(path: &Path, data: &[u8]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(path.parent().expect("chunks are in folders"))?;

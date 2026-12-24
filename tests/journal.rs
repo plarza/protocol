@@ -328,7 +328,7 @@ async fn a_watch_tells_of_news_and_ends_with_the_right_to_it() {
     let (secret, id) = (a.log().current_secret(), a.identity);
     let item = aza::data::SyncItem::seal(id, APP, "i", 1, secret, &[0; 32], b"x");
     let before = late.next();
-    a.node().put_sync(&item, &phone.signer().unwrap()).await.unwrap();
+    a.node().put_sync(&item, &device(&a)).await.unwrap();
     tokio::time::timeout(wait, before).await.unwrap().unwrap();
     // The account changed: every watch ends, and only who may opens another.
     a.revoke_client(&mac.fingerprint()).await.unwrap();
@@ -447,8 +447,8 @@ async fn a_node_restored_from_an_old_copy_is_noticed_and_nothing_is_lost() {
     let next = note("next", b"3");
     let page = p.sync(&Cursor::START, Some(Append { n: 3, time: p.now(), data: &next })).await.unwrap();
     assert_eq!(page.append, Some(Appended::Rewound { last: 1 }));
-    // Told so, it sends what is missing, and everyone reads from the start, even whoever's place
-    // the new batches would have hidden.
+    // Told so, it sends what is missing, and the Mac is still told, though the new batches are past
+    // its place.
     let lost = note("lost", b"2");
     for (n, data) in [(2, &lost), (3, &next)] {
         let page = p.sync(&page.cursor, Some(Append { n, time: p.now(), data })).await.unwrap();
@@ -527,15 +527,14 @@ async fn data_from_the_released_node_and_client_carries_over() {
         write(&c, "new", b"in the journal").await.unwrap();
     }
 
-    // The released client goes on, on the same data, and what it writes shows in the journal.
     let mut timeline = clients.remove(0);
     let again = timeline.read_all().await.unwrap();
     assert_eq!(again, wanted[0]);
-    timeline.write("fixes/2026-03", 3, b"by the old version").await.unwrap();
+    // The app has a journal now, so an older version's edit is refused rather than taken and lost
+    // to an earlier one. What it reads is as it was.
+    let refused = timeline.write("fixes/2026-03", 3, b"by the old version").await;
+    assert!(matches!(refused, Err(aza_old::Error::Node { status: 409, .. })), "{refused:?}");
     let c = Client::open(&saved[0], &key).unwrap();
-    let page = c.journal().unwrap().sync(&Cursor::START, None).await.unwrap();
-    let old = |e: &Entry| matches!(e, Entry::Item { version: 3, data, .. } if data == b"by the old version");
-    assert!(page.entries.iter().any(old));
 
     // Back to the released node on the same database, and forward again: nothing is lost.
     stop.send(()).unwrap();
@@ -544,7 +543,7 @@ async fn data_from_the_released_node_and_client_carries_over() {
     let mut config = aza_node_old::Config::new(&url);
     config.db = Some(db.to_str().unwrap().into());
     let old_node = tokio::spawn(aza_node_old::serve(config, listener));
-    timeline.write("fixes/2026-03", 4, b"while rolled back").await.unwrap();
+    timeline.write("fixes/2026-03", 3, b"while rolled back").await.unwrap();
     assert_eq!(timeline.read_all().await.unwrap().len(), again.len());
     old_node.abort();
     tokio::time::sleep(Duration::from_millis(256)).await;

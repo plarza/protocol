@@ -20,6 +20,12 @@ pub fn cached_work(identity: &Hash, genesis_without_sig: &[u8]) -> u32 {
     if let Some(w) = cache.lock().unwrap().get(identity) {
         return *w;
     }
+    // One at a time: each takes 64 MiB, and strangers can ask for many.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(w) = cache.lock().unwrap().get(identity) {
+        return *w;
+    }
     let w = work(genesis_without_sig);
     let mut cache = cache.lock().unwrap();
     if cache.len() >= 100_000 {

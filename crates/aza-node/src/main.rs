@@ -2,14 +2,14 @@
 //!
 //! ```text
 //! aza-node --url https://node.example [--listen 0.0.0.0:8080] [--db aza-node.db]
-//!          [--min-work 6] [--quota 1000000] [--file-quota <bytes>] [--max-total <bytes>]
+//!          [--min-work 6] [--quota 1000000] [--file-quota <bytes>] [--max-files <bytes>] [--max-total <bytes>]
 //! ```
 use aza_node::Config;
 use tokio::signal::unix::{SignalKind, signal};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: aza-node --url <public URL> [--listen <addr>] [--db <file>] [--min-work <bits>] [--quota <bytes>] [--file-quota <bytes>] [--max-total <bytes>]"
+        "usage: aza-node --url <public URL> [--listen <addr>] [--db <file>] [--min-work <bits>] [--quota <bytes>] [--file-quota <bytes>] [--max-files <bytes>] [--max-total <bytes>]"
     );
     std::process::exit(2)
 }
@@ -23,6 +23,7 @@ async fn main() -> std::io::Result<()> {
     let mut min_work = None;
     let mut quota = None;
     let mut file_quota = None;
+    let mut max_files = None;
     let mut max_total = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
@@ -33,6 +34,7 @@ async fn main() -> std::io::Result<()> {
             "--min-work" => min_work = Some(val().parse().unwrap_or_else(|_| usage())),
             "--quota" => quota = Some(val().parse().unwrap_or_else(|_| usage())),
             "--file-quota" => file_quota = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--max-files" => max_files = Some(val().parse().unwrap_or_else(|_| usage())),
             "--max-total" => max_total = Some(val().parse().unwrap_or_else(|_| usage())),
             _ => usage(),
         }
@@ -43,6 +45,7 @@ async fn main() -> std::io::Result<()> {
         config.min_work = w;
     }
     config.max_total = max_total;
+    config.max_files = max_files;
     if let Some(q) = quota {
         config.quota = q;
     }
