@@ -647,6 +647,13 @@ impl AzaDevice {
         Ok(())
     }
 
+    /// Seals under the current data secret whatever an interrupted replacement, or one by an older
+    /// aza app, left under an earlier one. Reads everything the account holds.
+    pub async fn reencrypt_stale(&self) -> R<()> {
+        self.inner.lock().await.reencrypt_stale().await?;
+        Ok(())
+    }
+
     pub async fn contact_requests(&self) -> R<Vec<ContactRequestInfo>> {
         Ok(self
             .inner

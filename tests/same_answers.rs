@@ -100,7 +100,8 @@ async fn every_request_is_answered_as_the_released_node_does() {
     }
     let ((la, old), (lb, new)) = (listen().await, listen().await);
     tokio::spawn(aza_node_old::serve(old_config(&url, &dir.join("a.db")), la));
-    let config = aza_node::Config { db: Some(dir.join("b.db").to_str().unwrap().into()), ..aza_node::Config::new(&url) };
+    let config =
+        aza_node::Config { db: Some(dir.join("b.db").to_str().unwrap().into()), ..aza_node::Config::new(&url) };
     tokio::spawn(aza_node::serve(config, lb));
     let host = url.strip_prefix("http://").unwrap().to_string();
     let mut b = Both { http: reqwest::Client::new(), host, old, new, asked: 0 };
@@ -110,7 +111,8 @@ async fn every_request_is_answered_as_the_released_node_does() {
     let [n, r, p, c, gone] = [&notes, &reader, &posts, &chat, &revoked].map(|x| x.signer().unwrap());
     let stranger = Signer { identity: app.identity, by: [9; 32], key: SigningKey::generate() };
     let forger = Signer { key: SigningKey::generate(), ..n.clone() };
-    let everyone = [None, Some(&device), Some(&n), Some(&r), Some(&p), Some(&c), Some(&gone), Some(&stranger), Some(&forger)];
+    let everyone =
+        [None, Some(&device), Some(&n), Some(&r), Some(&p), Some(&c), Some(&gone), Some(&stranger), Some(&forger)];
     let (fp, tag_hex) = (hex(&chat.fingerprint()), hex(&tag));
 
     // Reads, by everyone who might and might not.

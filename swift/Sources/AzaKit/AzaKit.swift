@@ -1390,6 +1390,12 @@ public protocol AzaDeviceProtocol: AnyObject, Sendable {
     func profile() async throws  -> ProfileInfo
     
     /**
+     * Seals under the current data secret whatever an interrupted replacement, or one by an older
+     * aza app, left under an earlier one. Reads everything the account holds.
+     */
+    func reencryptStale() async throws 
+    
+    /**
      * Reads the newest log and keeps the identity in order (`upkeep`): after a device has
      * signed itself out, its envelopes, tags and profile record are replaced.
      */
@@ -1836,6 +1842,26 @@ open func profile()async throws  -> ProfileInfo  {
             completeFunc: ffi_aza_kit_rust_future_complete_rust_buffer,
             freeFunc: ffi_aza_kit_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeProfileInfo_lift,
+            errorHandler: FfiConverterTypeAzaError_lift
+        )
+}
+    
+    /**
+     * Seals under the current data secret whatever an interrupted replacement, or one by an older
+     * aza app, left under an earlier one. Reads everything the account holds.
+     */
+open func reencryptStale()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_method_azadevice_reencrypt_stale(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_void,
+            completeFunc: ffi_aza_kit_rust_future_complete_void,
+            freeFunc: ffi_aza_kit_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeAzaError_lift
         )
 }
@@ -4035,6 +4061,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azadevice_profile() != 11022) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_method_azadevice_reencrypt_stale() != 3945) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azadevice_refresh() != 61695) {
