@@ -503,6 +503,22 @@ fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
+    typealias FfiType = UInt32
+    typealias SwiftType = UInt32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -621,7 +637,17 @@ public protocol AzaClientProtocol: AnyObject, Sendable {
     
     func deleteMessage(inbox: String, item: String) async throws 
     
+    /**
+     * Deletes files nothing refers to any more.
+     */
+    func dropFiles(files: [Data]) async throws 
+    
     func fingerprint() async  -> String
+    
+    /**
+     * Writes a file to `path`, going on from where an earlier try stopped.
+     */
+    func getFile(file: Data, path: String) async throws 
     
     /**
      * The identity ID once signed in.
@@ -655,14 +681,14 @@ public protocol AzaClientProtocol: AnyObject, Sendable {
     func publishKeyPackages(keys: [Data], packages: [Data]) async throws 
     
     /**
-     * Every item of this app's sync data, newest version of each name.
+     * Stores a file; returns the reference that opens it, to keep in a batch.
      */
-    func readAll() async throws  -> [SyncItem]
+    func putFile(path: String) async throws  -> Data
     
     /**
-     * Items stored or changed since the last read.
+     * Up to `length` bytes of a file from `offset`.
      */
-    func readChanges() async throws  -> [SyncItem]
+    func readFile(file: Data, offset: UInt64, length: UInt32) async throws  -> Data
     
     /**
      * Takes the return URL the aza app opened (`…#aza=…`) and uploads the certificate.
@@ -694,10 +720,21 @@ public protocol AzaClientProtocol: AnyObject, Sendable {
     func signIn(challenge: Data) async throws  -> SignIn
     
     /**
-     * Stores `data` as `version`: one more than the stored version, 1 for a new item. Fails with
-     * `Conflict` if another client wrote first: read, merge, and write the next version.
+     * Stores `parts` in place of everything up to `cursor`, for devices that start later. `base`
+     * is that of the page `cursor` is from. False if another client's snapshot was first.
      */
-    func write(name: String, version: UInt64, data: Data) async throws 
+    func snapshot(cursor: Data, base: UInt64, parts: [Data]) async throws  -> Bool
+    
+    /**
+     * Stores `append`, if given, and reads what follows `cursor`, in one request. No cursor
+     * starts from the beginning.
+     */
+    func sync(cursor: Data?, append: AzaAppend?) async throws  -> AzaPage
+    
+    /**
+     * Tells of changes after `cursor` as other clients store them. Sync first.
+     */
+    func watch(cursor: Data?) async throws  -> AzaWatch
     
 }
 /**
@@ -830,6 +867,25 @@ open func deleteMessage(inbox: String, item: String)async throws   {
         )
 }
     
+    /**
+     * Deletes files nothing refers to any more.
+     */
+open func dropFiles(files: [Data])async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_method_azaclient_drop_files(
+                        self.uniffiCloneHandle(),FfiConverterSequenceData.lower(files)
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_void,
+            completeFunc: ffi_aza_kit_rust_future_complete_void,
+            freeFunc: ffi_aza_kit_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeAzaError_lift
+        )
+}
+    
 open func fingerprint()async  -> String  {
     return
         try!  await uniffiRustCallAsync(
@@ -844,6 +900,25 @@ open func fingerprint()async  -> String  {
             liftFunc: FfiConverterString.lift,
             errorHandler: nil
             
+        )
+}
+    
+    /**
+     * Writes a file to `path`, going on from where an earlier try stopped.
+     */
+open func getFile(file: Data, path: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_method_azaclient_get_file(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(file),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_void,
+            completeFunc: ffi_aza_kit_rust_future_complete_void,
+            freeFunc: ffi_aza_kit_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeAzaError_lift
         )
 }
     
@@ -964,39 +1039,39 @@ open func publishKeyPackages(keys: [Data], packages: [Data])async throws   {
 }
     
     /**
-     * Every item of this app's sync data, newest version of each name.
+     * Stores a file; returns the reference that opens it, to keep in a batch.
      */
-open func readAll()async throws  -> [SyncItem]  {
+open func putFile(path: String)async throws  -> Data  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_aza_kit_fn_method_azaclient_read_all(
-                        self.uniffiCloneHandle()
+                uniffi_aza_kit_fn_method_azaclient_put_file(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(path)
                 )
             },
             pollFunc: ffi_aza_kit_rust_future_poll_rust_buffer,
             completeFunc: ffi_aza_kit_rust_future_complete_rust_buffer,
             freeFunc: ffi_aza_kit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeSyncItem.lift,
+            liftFunc: FfiConverterData.lift,
             errorHandler: FfiConverterTypeAzaError_lift
         )
 }
     
     /**
-     * Items stored or changed since the last read.
+     * Up to `length` bytes of a file from `offset`.
      */
-open func readChanges()async throws  -> [SyncItem]  {
+open func readFile(file: Data, offset: UInt64, length: UInt32)async throws  -> Data  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_aza_kit_fn_method_azaclient_read_changes(
-                        self.uniffiCloneHandle()
+                uniffi_aza_kit_fn_method_azaclient_read_file(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(file),FfiConverterUInt64.lower(offset),FfiConverterUInt32.lower(length)
                 )
             },
             pollFunc: ffi_aza_kit_rust_future_poll_rust_buffer,
             completeFunc: ffi_aza_kit_rust_future_complete_rust_buffer,
             freeFunc: ffi_aza_kit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeSyncItem.lift,
+            liftFunc: FfiConverterData.lift,
             errorHandler: FfiConverterTypeAzaError_lift
         )
 }
@@ -1130,21 +1205,60 @@ open func signIn(challenge: Data)async throws  -> SignIn  {
 }
     
     /**
-     * Stores `data` as `version`: one more than the stored version, 1 for a new item. Fails with
-     * `Conflict` if another client wrote first: read, merge, and write the next version.
+     * Stores `parts` in place of everything up to `cursor`, for devices that start later. `base`
+     * is that of the page `cursor` is from. False if another client's snapshot was first.
      */
-open func write(name: String, version: UInt64, data: Data)async throws   {
+open func snapshot(cursor: Data, base: UInt64, parts: [Data])async throws  -> Bool  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_aza_kit_fn_method_azaclient_write(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(name),FfiConverterUInt64.lower(version),FfiConverterData.lower(data)
+                uniffi_aza_kit_fn_method_azaclient_snapshot(
+                        self.uniffiCloneHandle(),FfiConverterData.lower(cursor),FfiConverterUInt64.lower(base),FfiConverterSequenceData.lower(parts)
                 )
             },
-            pollFunc: ffi_aza_kit_rust_future_poll_void,
-            completeFunc: ffi_aza_kit_rust_future_complete_void,
-            freeFunc: ffi_aza_kit_rust_future_free_void,
-            liftFunc: { $0 },
+            pollFunc: ffi_aza_kit_rust_future_poll_i8,
+            completeFunc: ffi_aza_kit_rust_future_complete_i8,
+            freeFunc: ffi_aza_kit_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeAzaError_lift
+        )
+}
+    
+    /**
+     * Stores `append`, if given, and reads what follows `cursor`, in one request. No cursor
+     * starts from the beginning.
+     */
+open func sync(cursor: Data?, append: AzaAppend?)async throws  -> AzaPage  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_method_azaclient_sync(
+                        self.uniffiCloneHandle(),FfiConverterOptionData.lower(cursor),FfiConverterOptionTypeAzaAppend.lower(append)
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_aza_kit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_aza_kit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAzaPage_lift,
+            errorHandler: FfiConverterTypeAzaError_lift
+        )
+}
+    
+    /**
+     * Tells of changes after `cursor` as other clients store them. Sync first.
+     */
+open func watch(cursor: Data?)async throws  -> AzaWatch  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_method_azaclient_watch(
+                        self.uniffiCloneHandle(),FfiConverterOptionData.lower(cursor)
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_u64,
+            completeFunc: ffi_aza_kit_rust_future_complete_u64,
+            freeFunc: ffi_aza_kit_rust_future_free_u64,
+            liftFunc: FfiConverterTypeAzaWatch_lift,
             errorHandler: FfiConverterTypeAzaError_lift
         )
 }
@@ -2245,6 +2359,144 @@ public func FfiConverterTypeAzaPairing_lift(_ handle: UInt64) throws -> AzaPairi
 
 
 
+
+
+/**
+ * An open watch on an app's journal.
+ */
+public protocol AzaWatchProtocol: AnyObject, Sendable {
+    
+    /**
+     * The journal's newest position, once there is something new. An error means the watch is
+     * over: sync, then open another.
+     */
+    func next() async throws  -> UInt64
+    
+}
+/**
+ * An open watch on an app's journal.
+ */
+open class AzaWatch: AzaWatchProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_aza_kit_fn_clone_azawatch(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_aza_kit_fn_free_azawatch(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The journal's newest position, once there is something new. An error means the watch is
+     * over: sync, then open another.
+     */
+open func next()async throws  -> UInt64  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_method_azawatch_next(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_u64,
+            completeFunc: ffi_aza_kit_rust_future_complete_u64,
+            freeFunc: ffi_aza_kit_rust_future_free_u64,
+            liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeAzaError_lift
+        )
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAzaWatch: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = AzaWatch
+
+    public static func lift(_ handle: UInt64) throws -> AzaWatch {
+        return AzaWatch(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: AzaWatch) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AzaWatch {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: AzaWatch, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAzaWatch_lift(_ handle: UInt64) throws -> AzaWatch {
+    return try FfiConverterTypeAzaWatch.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAzaWatch_lower(_ value: AzaWatch) -> UInt64 {
+    return FfiConverterTypeAzaWatch.lower(value)
+}
+
+
+
+
 /**
  * An app approval: in effect, or asked for.
  */
@@ -2333,6 +2585,158 @@ public func FfiConverterTypeApprovalInfo_lift(_ buf: RustBuffer) throws -> Appro
 #endif
 @Sendable public func FfiConverterTypeApprovalInfo_lower(_ value: ApprovalInfo) -> RustBuffer {
     return FfiConverterTypeApprovalInfo.lower(value)
+}
+
+
+/**
+ * A batch to store: `n` is one more than the last this client stored, or the same again to send
+ * the same data again; `time` that of the latest stamp in it, in milliseconds since 1970.
+ */
+public struct AzaAppend: Equatable, Hashable {
+    public var n: UInt64
+    public var time: UInt64
+    public var data: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(n: UInt64, time: UInt64, data: Data) {
+        self.n = n
+        self.time = time
+        self.data = data
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AzaAppend: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAzaAppend: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AzaAppend {
+        return
+            try AzaAppend(
+                n: FfiConverterUInt64.read(from: &buf), 
+                time: FfiConverterUInt64.read(from: &buf), 
+                data: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AzaAppend, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.n, into: &buf)
+        FfiConverterUInt64.write(value.time, into: &buf)
+        FfiConverterData.write(value.data, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAzaAppend_lift(_ buf: RustBuffer) throws -> AzaAppend {
+    return try FfiConverterTypeAzaAppend.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAzaAppend_lower(_ value: AzaAppend) -> RustBuffer {
+    return FfiConverterTypeAzaAppend.lower(value)
+}
+
+
+/**
+ * What a journal holds after a cursor (`aza::journal::Page`). Apply `snapshot`, then `entries`,
+ * and keep `cursor` with what they changed.
+ */
+public struct AzaPage: Equatable, Hashable {
+    public var snapshot: [Data]?
+    public var entries: [AzaEntry]
+    public var cursor: Data
+    public var more: Bool
+    public var append: AzaAppended?
+    public var lastN: UInt64
+    public var rewound: Bool
+    public var base: UInt64
+    public var tailBatches: UInt64
+    public var tailBytes: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(snapshot: [Data]?, entries: [AzaEntry], cursor: Data, more: Bool, append: AzaAppended?, lastN: UInt64, rewound: Bool, base: UInt64, tailBatches: UInt64, tailBytes: UInt64) {
+        self.snapshot = snapshot
+        self.entries = entries
+        self.cursor = cursor
+        self.more = more
+        self.append = append
+        self.lastN = lastN
+        self.rewound = rewound
+        self.base = base
+        self.tailBatches = tailBatches
+        self.tailBytes = tailBytes
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AzaPage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAzaPage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AzaPage {
+        return
+            try AzaPage(
+                snapshot: FfiConverterOptionSequenceData.read(from: &buf), 
+                entries: FfiConverterSequenceTypeAzaEntry.read(from: &buf), 
+                cursor: FfiConverterData.read(from: &buf), 
+                more: FfiConverterBool.read(from: &buf), 
+                append: FfiConverterOptionTypeAzaAppended.read(from: &buf), 
+                lastN: FfiConverterUInt64.read(from: &buf), 
+                rewound: FfiConverterBool.read(from: &buf), 
+                base: FfiConverterUInt64.read(from: &buf), 
+                tailBatches: FfiConverterUInt64.read(from: &buf), 
+                tailBytes: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AzaPage, into buf: inout [UInt8]) {
+        FfiConverterOptionSequenceData.write(value.snapshot, into: &buf)
+        FfiConverterSequenceTypeAzaEntry.write(value.entries, into: &buf)
+        FfiConverterData.write(value.cursor, into: &buf)
+        FfiConverterBool.write(value.more, into: &buf)
+        FfiConverterOptionTypeAzaAppended.write(value.append, into: &buf)
+        FfiConverterUInt64.write(value.lastN, into: &buf)
+        FfiConverterBool.write(value.rewound, into: &buf)
+        FfiConverterUInt64.write(value.base, into: &buf)
+        FfiConverterUInt64.write(value.tailBatches, into: &buf)
+        FfiConverterUInt64.write(value.tailBytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAzaPage_lift(_ buf: RustBuffer) throws -> AzaPage {
+    return try FfiConverterTypeAzaPage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAzaPage_lower(_ value: AzaPage) -> RustBuffer {
+    return FfiConverterTypeAzaPage.lower(value)
 }
 
 
@@ -2715,47 +3119,87 @@ public func FfiConverterTypeSignIn_lift(_ buf: RustBuffer) throws -> SignIn {
 
 
 /**
- * One item of an app's sync data, decrypted.
+ * What became of an `AzaAppend` (`aza::journal::Appended`).
  */
-public struct SyncItem: Equatable, Hashable {
-    public var name: String
-    public var version: UInt64
-    public var data: Data
 
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(name: String, version: UInt64, data: Data) {
-        self.name = name
-        self.version = version
-        self.data = data
-    }
-
+public enum AzaAppended: Equatable, Hashable {
     
+    case stored(seq: UInt64
+    )
+    case position(last: UInt64
+    )
+    case rewound(last: UInt64
+    )
+    case clock(now: UInt64
+    )
+    case full
 
-    
+
+
+
+
 }
 
 #if compiler(>=6)
-extension SyncItem: Sendable {}
+extension AzaAppended: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeSyncItem: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncItem {
-        return
-            try SyncItem(
-                name: FfiConverterString.read(from: &buf), 
-                version: FfiConverterUInt64.read(from: &buf), 
-                data: FfiConverterData.read(from: &buf)
+public struct FfiConverterTypeAzaAppended: FfiConverterRustBuffer {
+    typealias SwiftType = AzaAppended
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AzaAppended {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .stored(seq: try FfiConverterUInt64.read(from: &buf)
         )
+        
+        case 2: return .position(last: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 3: return .rewound(last: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 4: return .clock(now: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 5: return .full
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
     }
 
-    public static func write(_ value: SyncItem, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterUInt64.write(value.version, into: &buf)
-        FfiConverterData.write(value.data, into: &buf)
+    public static func write(_ value: AzaAppended, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .stored(seq):
+            writeInt(&buf, Int32(1))
+            FfiConverterUInt64.write(seq, into: &buf)
+            
+        
+        case let .position(last):
+            writeInt(&buf, Int32(2))
+            FfiConverterUInt64.write(last, into: &buf)
+            
+        
+        case let .rewound(last):
+            writeInt(&buf, Int32(3))
+            FfiConverterUInt64.write(last, into: &buf)
+            
+        
+        case let .clock(now):
+            writeInt(&buf, Int32(4))
+            FfiConverterUInt64.write(now, into: &buf)
+            
+        
+        case .full:
+            writeInt(&buf, Int32(5))
+        
+        }
     }
 }
 
@@ -2763,16 +3207,109 @@ public struct FfiConverterTypeSyncItem: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSyncItem_lift(_ buf: RustBuffer) throws -> SyncItem {
-    return try FfiConverterTypeSyncItem.lift(buf)
+public func FfiConverterTypeAzaAppended_lift(_ buf: RustBuffer) throws -> AzaAppended {
+    return try FfiConverterTypeAzaAppended.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-@Sendable public func FfiConverterTypeSyncItem_lower(_ value: SyncItem) -> RustBuffer {
-    return FfiConverterTypeSyncItem.lower(value)
+@Sendable public func FfiConverterTypeAzaAppended_lower(_ value: AzaAppended) -> RustBuffer {
+    return FfiConverterTypeAzaAppended.lower(value)
 }
+
+
+
+/**
+ * One entry of an app's journal, decrypted.
+ */
+
+public enum AzaEntry: Equatable, Hashable {
+    
+    case batch(seq: UInt64, writer: String, n: UInt64, time: UInt64, data: Data
+    )
+    case item(seq: UInt64, name: String, version: UInt64, data: Data
+    )
+    case unreadable(seq: UInt64
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AzaEntry: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAzaEntry: FfiConverterRustBuffer {
+    typealias SwiftType = AzaEntry
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AzaEntry {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .batch(seq: try FfiConverterUInt64.read(from: &buf), writer: try FfiConverterString.read(from: &buf), n: try FfiConverterUInt64.read(from: &buf), time: try FfiConverterUInt64.read(from: &buf), data: try FfiConverterData.read(from: &buf)
+        )
+        
+        case 2: return .item(seq: try FfiConverterUInt64.read(from: &buf), name: try FfiConverterString.read(from: &buf), version: try FfiConverterUInt64.read(from: &buf), data: try FfiConverterData.read(from: &buf)
+        )
+        
+        case 3: return .unreadable(seq: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AzaEntry, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .batch(seq,writer,n,time,data):
+            writeInt(&buf, Int32(1))
+            FfiConverterUInt64.write(seq, into: &buf)
+            FfiConverterString.write(writer, into: &buf)
+            FfiConverterUInt64.write(n, into: &buf)
+            FfiConverterUInt64.write(time, into: &buf)
+            FfiConverterData.write(data, into: &buf)
+            
+        
+        case let .item(seq,name,version,data):
+            writeInt(&buf, Int32(2))
+            FfiConverterUInt64.write(seq, into: &buf)
+            FfiConverterString.write(name, into: &buf)
+            FfiConverterUInt64.write(version, into: &buf)
+            FfiConverterData.write(data, into: &buf)
+            
+        
+        case let .unreadable(seq):
+            writeInt(&buf, Int32(3))
+            FfiConverterUInt64.write(seq, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAzaEntry_lift(_ buf: RustBuffer) throws -> AzaEntry {
+    return try FfiConverterTypeAzaEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAzaEntry_lower(_ value: AzaEntry) -> RustBuffer {
+    return FfiConverterTypeAzaEntry.lower(value)
+}
+
 
 
 /**
@@ -2801,6 +3338,8 @@ enum AzaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     case BadPassword
     case Unreadable
     case NoIdentity
+    case File(message: String
+    )
 
     
 
@@ -2863,6 +3402,9 @@ public struct FfiConverterTypeAzaError: FfiConverterRustBuffer {
         case 7: return .BadPassword
         case 8: return .Unreadable
         case 9: return .NoIdentity
+        case 10: return .File(
+            message: try FfiConverterString.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2917,6 +3459,11 @@ public struct FfiConverterTypeAzaError: FfiConverterRustBuffer {
         case .NoIdentity:
             writeInt(&buf, Int32(9))
         
+        
+        case let .File(message):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(message, into: &buf)
+            
         }
     }
 }
@@ -3003,6 +3550,78 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterData.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeAzaAppend: FfiConverterRustBuffer {
+    typealias SwiftType = AzaAppend?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAzaAppend.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAzaAppend.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeAzaAppended: FfiConverterRustBuffer {
+    typealias SwiftType = AzaAppended?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAzaAppended.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAzaAppended.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceData: FfiConverterRustBuffer {
+    typealias SwiftType = [Data]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceData.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceData.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3186,23 +3805,23 @@ fileprivate struct FfiConverterSequenceTypeRecordInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeSyncItem: FfiConverterRustBuffer {
-    typealias SwiftType = [SyncItem]
+fileprivate struct FfiConverterSequenceTypeAzaEntry: FfiConverterRustBuffer {
+    typealias SwiftType = [AzaEntry]
 
-    public static func write(_ value: [SyncItem], into buf: inout [UInt8]) {
+    public static func write(_ value: [AzaEntry], into buf: inout [UInt8]) {
         let len = Int32(value.count)
         writeInt(&buf, len)
         for item in value {
-            FfiConverterTypeSyncItem.write(item, into: &buf)
+            FfiConverterTypeAzaEntry.write(item, into: &buf)
         }
     }
 
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SyncItem] {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AzaEntry] {
         let len: Int32 = try readInt(&buf)
-        var seq = [SyncItem]()
+        var seq = [AzaEntry]()
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeSyncItem.read(from: &buf))
+            seq.append(try FfiConverterTypeAzaEntry.read(from: &buf))
         }
         return seq
     }
@@ -3301,7 +3920,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_aza_kit_checksum_method_azaclient_delete_message() != 13513) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_aza_kit_checksum_method_azaclient_drop_files() != 18323) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_aza_kit_checksum_method_azaclient_fingerprint() != 51661) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_method_azaclient_get_file() != 8029) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azaclient_identity() != 47900) {
@@ -3322,10 +3947,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_aza_kit_checksum_method_azaclient_publish_key_packages() != 63723) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_read_all() != 21742) {
+    if (uniffi_aza_kit_checksum_method_azaclient_put_file() != 58468) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_read_changes() != 46900) {
+    if (uniffi_aza_kit_checksum_method_azaclient_read_file() != 26078) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azaclient_receive() != 7277) {
@@ -3349,7 +3974,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_aza_kit_checksum_method_azaclient_sign_in() != 59437) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_aza_kit_checksum_method_azaclient_write() != 25651) {
+    if (uniffi_aza_kit_checksum_method_azaclient_snapshot() != 6659) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_method_azaclient_sync() != 35997) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_method_azaclient_watch() != 37657) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azadevice_accept_contact_request() != 19833) {
@@ -3446,6 +4077,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_method_azapairing_qr() != 65501) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_method_azawatch_next() != 8167) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_constructor_azaclient_load() != 19487) {
