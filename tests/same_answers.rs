@@ -9,6 +9,8 @@ use aza_old::crypto::{SigningKey, sha256};
 use aza_old::data::{SyncItem, contact_tag};
 use aza_old::message::InboxItem;
 use aza_old::node::{Auth, PairingKeys, Signer, hex};
+use aza_old::profile::Profile;
+use aza_old::record::{InclusionProof, Record};
 use std::path::Path;
 use std::time::Duration;
 
@@ -164,6 +166,43 @@ async fn every_request_is_answered_as_the_released_node_does() {
     for by in everyone {
         b.ask("PUT", &at("who"), &item("who", 9, b"x"), by).await;
     }
+    // Public records and their endorsements, and profile records.
+    let record = |name: &str, version| {
+        let content = Some("more".into());
+        Record::sign(posts.certificate().unwrap(), name, version, content, &p.key).unwrap().to_value().to_bytes()
+    };
+    let record_at = format!("records/{id}/posts.example/p%2F2");
+    for by in everyone {
+        b.ask("PUT", &record_at, &record("p/2", 1), by).await;
+    }
+    assert_eq!(b.ask("PUT", &record_at, &record("p/2", 2), Some(&p)).await, 200);
+    assert_eq!(b.ask("PUT", &record_at, &record("p/2", 2), Some(&p)).await, 409);
+    assert_eq!(b.ask("PUT", &record_at, &record("p/3", 1), Some(&p)).await, 400);
+    let proof = InclusionProof { change: app.identity, index: 0, size: 1, path: vec![] }.to_value().to_bytes();
+    for by in everyone {
+        b.ask("PUT", &format!("{record_at}/1/endorsed"), &proof, by).await;
+    }
+    let profile = |version| {
+        let fields = Value::map([("name", "mira b".into())]);
+        Profile::sign(app.identity, version, fields, app.device().id, &app.device().key).unwrap().to_value().to_bytes()
+    };
+    for by in everyone {
+        b.ask("PUT", &format!("profile/{id}"), &profile(9), by).await;
+    }
+    assert_eq!(b.ask("PUT", &format!("profile/{id}"), &profile(3), Some(&device)).await, 409);
+
+    // An export, taken in again by each: everything it holds is written once more.
+    let path = format!("/aza/v1/export/{id}");
+    let auth = Some(Auth::header(&device, &b.host, "GET", &path, b""));
+    let (200, _, export) = b.send(&b.old, "GET", &path, b"", &auth).await else { panic!("no export") };
+    for by in everyone {
+        b.ask("POST", &format!("import/{id}"), &export, by).await;
+    }
+    assert_eq!(b.ask("POST", &format!("import/{id}"), b"junk", Some(&device)).await, 400);
+    for path in &paths {
+        b.ask("GET", path, b"", Some(&device)).await;
+    }
+
     // Up to the storage limit, which both reach at the same byte.
     let big = vec![1u8; 12 << 20];
     let mut full = false;
@@ -213,7 +252,9 @@ async fn every_request_is_answered_as_the_released_node_does() {
     }
     let keys = PairingKeys { key: vec![0; 3], enc: vec![], label: "x".into() };
     assert_eq!(b.ask("POST", "pairing", &keys.to_value().to_bytes(), None).await, 400);
-    assert_eq!(b.ask("PUT", "pairing/none/reply", &letter, None).await, 400);
+    // A body without `sealed` is refused before the pairing is looked for; one with it, after.
+    assert_eq!(b.ask("PUT", "pairing/none/reply", &binding, None).await, 400);
+    assert_eq!(b.ask("PUT", "pairing/none/reply", &letter, None).await, 404);
 
     // The change log: what is held already, and junk.
     let log = Value::Array(app.log().changes().iter().map(|c| c.to_value().clone()).collect()).to_bytes();
