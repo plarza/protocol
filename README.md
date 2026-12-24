@@ -549,7 +549,7 @@ This repository implements everything above.
 cargo verus verify --manifest-path crates/aza-core/Cargo.toml   # needs Verus 0.2026.11.22 on PATH
 cargo test                                                     # every end-to-end test
 ./scripts/build-swift.sh && swift test                         # AzaKit, then its end-to-end test (needs cargo build --release -p aza-node)
-cargo run --release -p aza-bench -- target/bench                # old and new side by side, macOS only
+cargo run --release -p aza-bench -- target/bench                # old and new side by side
 cargo run -p aza-node -- --url https://node.example --listen 0.0.0.0:8080 --db aza-node.db
 ```
 

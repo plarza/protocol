@@ -410,7 +410,9 @@ impl Journal {
                 return Err(bad());
             }
             let chunks = s.chunks.iter().zip(keys).map(|(name, key)| ChunkRef { name: *name, key });
-            stream::iter(chunks.map(|c| self.get_chunk(c))).buffered(AT_ONCE).try_collect().await?
+            // Made here, not inside the stream: a closure held across an await isn't `Send` enough.
+            let gets: Vec<_> = chunks.map(|c| self.get_chunk(c)).collect();
+            stream::iter(gets).buffered(AT_ONCE).try_collect().await?
         };
         Ok(Snapshot { upto: s.upto, parts })
     }
@@ -447,10 +449,8 @@ impl Journal {
             {
                 let names = &request.snapshot.chunks;
                 let needed = (0..parts.len()).filter(|&i| missing.contains(&names[i]));
-                stream::iter(needed.map(|i| self.put_part(&node, parts.clone(), i, key)))
-                    .buffer_unordered(AT_ONCE)
-                    .try_collect::<()>()
-                    .await?;
+                let puts: Vec<_> = needed.map(|i| self.put_part(&node, parts.clone(), i, key)).collect();
+                stream::iter(puts).buffer_unordered(AT_ONCE).try_collect::<()>().await?;
                 stored = node.post_snapshot(self.place(), &request, &self.shared.signer).await?;
             }
             match stored {

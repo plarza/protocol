@@ -198,9 +198,7 @@ impl Db {
         db.busy_timeout(std::time::Duration::from_secs(8))?;
         db.set_prepared_statement_cache_capacity(128);
         // Recursive triggers, so replacing a row counts as removing the old one.
-        db.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA recursive_triggers = ON;",
-        )?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA recursive_triggers = ON;")?;
         Ok(Db { db, after: Default::default() })
     }
 
@@ -214,9 +212,11 @@ impl Db {
             self.db.execute_batch(&usage_triggers(t, "data", "LENGTH($.data)", "$.identity"))?;
             sums.push(format!("SELECT identity, LENGTH(data) AS data, 0 AS chunks FROM {t}"));
         }
-        for (t, column, size) in
-            [("batches", "data", "LENGTH($.data)"), ("snapshots", "data", "LENGTH($.data)"), ("chunks", "chunks", "$.size")]
-        {
+        for (t, column, size) in [
+            ("batches", "data", "LENGTH($.data)"),
+            ("snapshots", "data", "LENGTH($.data)"),
+            ("chunks", "chunks", "$.size"),
+        ] {
             self.db.execute_batch(&usage_triggers(t, column, size, JOURNAL_OWNER))?;
             let size = size.replace("$.", "");
             let (data, chunks) = if column == "data" { (size.as_str(), "0") } else { ("0", size.as_str()) };
@@ -416,7 +416,8 @@ impl Db {
 
     /// A journal's row; for an app with items at most, what its row would be, with `id` 0.
     pub fn journal(&self, identity: &Hash, app: &str) -> Q<JournalRow> {
-        let sql = "SELECT id, epoch, head, newest, dropped, batches, bytes FROM journals WHERE identity = ?1 AND app = ?2";
+        let sql =
+            "SELECT id, epoch, head, newest, dropped, batches, bytes FROM journals WHERE identity = ?1 AND app = ?2";
         let int = |r: &Row, i| Ok::<_, rusqlite::Error>(r.get::<_, i64>(i)? as u64);
         let row = self.rows(sql, params![identity, app], |r| {
             Ok(JournalRow {
@@ -449,9 +450,8 @@ impl Db {
 
     pub fn writer_of(&self, journal: i64, writer: &Hash) -> Q<Option<WriterRow>> {
         let sql = "SELECT n, id, seq FROM writers WHERE journal = ?1 AND writer = ?2";
-        let row = |r: &Row| {
-            Ok(WriterRow { n: r.get::<_, i64>(0)? as u64, id: r.get(1)?, seq: r.get::<_, i64>(2)? as u64 })
-        };
+        let row =
+            |r: &Row| Ok(WriterRow { n: r.get::<_, i64>(0)? as u64, id: r.get(1)?, seq: r.get::<_, i64>(2)? as u64 });
         Ok(self.rows(sql, params![journal, writer], row)?.pop())
     }
 
@@ -469,6 +469,7 @@ impl Db {
     }
 
     /// Stores a client's next batch at the identity's next position, which it returns.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_batch(
         &self,
         identity: &Hash,
@@ -507,7 +508,8 @@ impl Db {
 
     /// The same for an app's items.
     pub fn item_sizes(&self, identity: &Hash, app: &str, from: u64) -> Q<Vec<(u64, u64)>> {
-        let sql = "SELECT counter, LENGTH(data) FROM sync WHERE identity = ?1 AND app = ?2 AND counter > ?3 ORDER BY counter";
+        let sql =
+            "SELECT counter, LENGTH(data) FROM sync WHERE identity = ?1 AND app = ?2 AND counter > ?3 ORDER BY counter";
         self.rows(sql, params![identity, app, from as i64], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
         })

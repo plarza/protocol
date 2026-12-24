@@ -174,7 +174,9 @@ async fn run(
 
 /// Medians, with the least and most of the time taken.
 fn table(all: &[Run]) {
-    eprintln!("| Work | Round trip | | Requests | Sent KB | Received KB | Time ms (min–max) | Client CPU ms | Node CPU ms | Client peak MB | Node peak MB | Node wrote KB |");
+    eprintln!(
+        "| Work | Round trip | | Requests | Sent KB | Received KB | Time ms (min–max) | Client CPU ms | Node CPU ms | Client peak MB | Node peak MB | Node wrote KB |"
+    );
     eprintln!("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for delay in DELAYS {
         for (work, _) in WORK {
@@ -187,10 +189,11 @@ fn table(all: &[Run]) {
                     (v[v.len() / 2], v[0], v[v.len() - 1])
                 };
                 let mut cells = vec![work.to_string(), format!("{delay} ms"), format!("{version} ({})", runs.len())];
-                for i in 0..runs[0].figures.len() {
+                for (i, (name, _)) in runs[0].figures.iter().enumerate() {
                     let (mid, least, most) = column(i);
-                    let text = |v: f64| if v >= 100.0 || v == v.trunc() { format!("{v:.0}") } else { format!("{v:.1}") };
-                    let spread = runs[0].figures[i].0 == "wall_ms";
+                    let text =
+                        |v: f64| if v >= 100.0 || v == v.trunc() { format!("{v:.0}") } else { format!("{v:.1}") };
+                    let spread = *name == "wall_ms";
                     let spread = if spread { format!(" ({}–{})", text(least), text(most)) } else { String::new() };
                     cells.push(format!("{}{spread}", text(mid)));
                 }

@@ -4,9 +4,9 @@ use aza::certificate::{PUBLISH, READ, RECEIVE, SIGN_IN, WRITE};
 use aza::client::{self, Client};
 use aza::crypto::{Hash, SigningKey, sha256};
 use aza::data::contact_tag;
+use aza::journal::Appended;
 use aza::message::InboxItem;
 use aza::node::{Inbox, NodeClient, Signer, auth_message};
-use aza::journal::Appended;
 use aza::{Error, Value};
 use aza_tests::{read, write};
 

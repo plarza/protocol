@@ -86,14 +86,7 @@ impl Client {
             label: label.map(str::to_string),
         };
         request.validate()?;
-        let client = Client {
-            app: app.into(),
-            key,
-            enc,
-            certificate: None,
-            shared: None,
-            sent: Vec::new(),
-        };
+        let client = Client { app: app.into(), key, enc, certificate: None, shared: None, sent: Vec::new() };
         Ok((client, request))
     }
 

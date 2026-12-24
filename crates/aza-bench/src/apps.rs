@@ -22,7 +22,7 @@ fn items() -> Vec<(String, usize)> {
 
 /// Bytes that don't compress or repeat, like packed fixes.
 fn noise(len: usize, seed: usize) -> Vec<u8> {
-    let mut x = seed as u64 * 0x9e37_79b9_7f4a_7c15 | 1;
+    let mut x = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut out = Vec::with_capacity(len + 8);
     while out.len() < len {
         x ^= x << 13;

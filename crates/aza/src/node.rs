@@ -219,8 +219,8 @@ pub struct Export {
 impl Export {
     pub fn to_value(&self) -> Value {
         let arr = |v: Vec<Value>| Value::Array(v);
-        let apps = (!self.apps.is_empty())
-            .then(|| ("apps", arr(self.apps.iter().map(|a| a.as_str().into()).collect())));
+        let apps =
+            (!self.apps.is_empty()).then(|| ("apps", arr(self.apps.iter().map(|a| a.as_str().into()).collect())));
         let fields = [
             ("log", arr(self.log.iter().map(|c| c.to_value().clone()).collect())),
             ("sync", arr(self.sync.iter().map(SyncItem::to_value).collect())),

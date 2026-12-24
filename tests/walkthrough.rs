@@ -1,4 +1,5 @@
 //! Section 14, end to end: aiden's identity from creation to messages, against a real node.
+use aza::{Error, Value};
 use aza::app::App;
 use aza::aza_app::{AzaApp, Endorse, Pairing};
 use aza::certificate::{PUBLISH, READ, RECEIVE, SIGN_IN, WRITE};
@@ -9,7 +10,6 @@ use aza::data::contact_tag;
 use aza::handle;
 use aza::node::NodeClient;
 use aza::provider::Provider;
-use aza::Value;
 use aza_tests::{FakeDns, read, write};
 
 #[tokio::test(flavor = "multi_thread")]

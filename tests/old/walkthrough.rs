@@ -49,7 +49,7 @@ async fn walkthrough() {
     mac.profile().await.unwrap();
 
     // 4. Handle: shown only once the DNS record names the identity.
-    let dns = FakeDns::default();
+    let dns = OldDns::default();
     assert!(!handle::verify(&dns, "sidny.me", &id).await);
     dns.set("_aza.sidny.me", &handle::txt_record(&id, &node));
     mac.set_handle(Some("sidny.me")).await.unwrap();

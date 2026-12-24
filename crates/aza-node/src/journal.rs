@@ -339,7 +339,8 @@ impl Node {
         }
         for snapshot in &p.snapshots {
             for name in &snapshot.chunks {
-                s.chunk(j.id, name)?.ok_or_else(|| Fail::Bad("chunks go before the snapshots that name them".into()))?;
+                s.chunk(j.id, name)?
+                    .ok_or_else(|| Fail::Bad("chunks go before the snapshots that name them".into()))?;
             }
             s.put_snapshot(j.id, snapshot.upto, &snapshot.chunks, &snapshot.to_value().to_bytes())?;
         }
@@ -426,4 +427,3 @@ impl Node {
         })
     }
 }
-

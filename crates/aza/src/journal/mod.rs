@@ -562,8 +562,13 @@ impl ChunkInfo {
     }
 
     pub fn from_value(v: &Value) -> Result<ChunkInfo> {
-        let read =
-            || Some(ChunkInfo { name: hash_at(v, "name")?, size: v.get("size")?.as_u64()?, file: v.get("file")?.as_bool()? });
+        let read = || {
+            Some(ChunkInfo {
+                name: hash_at(v, "name")?,
+                size: v.get("size")?.as_u64()?,
+                file: v.get("file")?.as_bool()?,
+            })
+        };
         read().ok_or(Error::Malformed("chunk list"))
     }
 }

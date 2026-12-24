@@ -834,9 +834,8 @@ impl AzaApp {
                     }
                 }
             }
-            rewrite.snapshots = (portion.snapshots.iter())
-                .filter_map(|s| s.reseal(at, &key(&s.secret)?, *name, &new))
-                .collect();
+            rewrite.snapshots =
+                (portion.snapshots.iter()).filter_map(|s| s.reseal(at, &key(&s.secret)?, *name, &new)).collect();
             if !rewrite.entries.is_empty() || !rewrite.snapshots.is_empty() {
                 self.node.post_rewrite(at, &rewrite, &self.signer()).await?;
             }

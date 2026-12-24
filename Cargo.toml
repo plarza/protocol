@@ -16,12 +16,14 @@ aza-node.workspace = true
 # The client library as last released, whose calls the node must go on answering as before
 # (tests/old_client.rs), and what the benchmark compares with.
 aza-old.workspace = true
-aza-node-old.workspace = true
 base64.workspace = true
-futures-util.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+aza-node-old.workspace = true
+futures-util.workspace = true
+rusqlite.workspace = true
 
 [workspace]
 resolver = "3"

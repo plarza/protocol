@@ -80,7 +80,7 @@ impl Journal {
                 let (node, at) = (&node, self.place());
                 async move { node.put_chunk(at, &c.name, ciphertext, true, signer).await }
             });
-            stream::iter(puts).buffer_unordered(AT_ONCE).try_collect::<()>().await?;
+            stream::iter(puts.collect::<Vec<_>>()).buffer_unordered(AT_ONCE).try_collect::<()>().await?;
             if last {
                 return FileRef::new(size, all);
             }
@@ -102,7 +102,7 @@ impl Journal {
         .await
         .map_err(io)?;
         let rest = file.chunks.iter().skip(have).map(|c| self.get_chunk(*c));
-        let mut parts = stream::iter(rest).buffered(AT_ONCE);
+        let mut parts = stream::iter(rest.collect::<Vec<_>>()).buffered(AT_ONCE);
         while let Some(bytes) = parts.next().await {
             let bytes = bytes?;
             out = blocking(move || out.write_all(&bytes).map(|()| out)).await.map_err(io)?;
@@ -130,13 +130,10 @@ impl Journal {
         let part = MAX_PART as u64;
         let (first, last) = ((offset / part) as usize, ((end - 1) / part) as usize);
         let wanted = file.chunks[first..=last].iter().map(|c| self.get_chunk(*c));
-        let parts: Vec<Vec<u8>> = stream::iter(wanted).buffered(AT_ONCE).try_collect().await?;
+        let parts: Vec<Vec<u8>> = stream::iter(wanted.collect::<Vec<_>>()).buffered(AT_ONCE).try_collect().await?;
         let bytes = parts.concat();
         let start = (offset - first as u64 * part) as usize;
-        bytes
-            .get(start..start + (end - offset) as usize)
-            .map(<[u8]>::to_vec)
-            .ok_or(Error::Malformed("file reference"))
+        bytes.get(start..start + (end - offset) as usize).map(<[u8]>::to_vec).ok_or(Error::Malformed("file reference"))
     }
 
     /// Deletes files' chunks from the node. Files with the same bytes share chunks: drop one only

@@ -146,7 +146,10 @@ async fn scopes_apps_and_revocation_hold_for_journals() {
     let reading = reader.signer().unwrap();
     assert_eq!(status(write(&reader, "a", b"2").await.unwrap_err()), 403);
     assert_eq!(status(nc.post_chunks(ours, &keep, &reading).await.unwrap_err()), 403);
-    assert_eq!(status(nc.put_chunk(ours, &aza::crypto::sha256(b"x"), b"x".to_vec(), true, &reading).await.unwrap_err()), 403);
+    assert_eq!(
+        status(nc.put_chunk(ours, &aza::crypto::sha256(b"x"), b"x".to_vec(), true, &reading).await.unwrap_err()),
+        403
+    );
     let j = reader.journal().unwrap();
     let cursor = j.sync(&Cursor::START, None).await.unwrap().cursor;
     assert_eq!(status(j.snapshot(&cursor, 0, Vec::new()).await.unwrap_err()), 403);
@@ -238,7 +241,7 @@ async fn only_the_parts_that_changed_are_sent_again() {
         let page = j.sync(&page.cursor, None).await.unwrap();
         assert_eq!(j.snapshot(&page.cursor, page.base, parts.clone()).await.unwrap(), SnapshotOutcome::Stored);
         now = on_disk();
-        assert_eq!(before.iter().filter(|n| now.contains(n)).count() >= 3, true, "three stay as they were");
+        assert!(before.iter().filter(|n| now.contains(n)).count() >= 3, "three stay as they were");
     }
     assert!(now.len() <= 8);
     let mut fresh = Notes::default();

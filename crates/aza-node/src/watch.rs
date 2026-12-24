@@ -1,8 +1,8 @@
 //! Watches: requests a node answers for as long as they last, with a journal's newest position
 //! each time it changes.
+use axum::body::Body;
 use aza::crypto::Hash;
 use aza::journal::WATCH_BEAT;
-use axum::body::Body;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
