@@ -4,6 +4,7 @@ use aza::aza_app::AzaApp;
 use aza::certificate::{READ, SIGN_IN, WRITE};
 use aza::client::Client;
 use aza::saved::StorageKey;
+use aza_tests::{read, write};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn saved_state_survives_a_restart() {
@@ -14,7 +15,7 @@ async fn saved_state_survives_a_restart() {
         Client::new("coach.aza.network", &[SIGN_IN, READ, WRITE], "https://coach.aza.network/aza").unwrap();
     let returned = phone.approve_url(&req.approve_url()).await.unwrap();
     coach.receive_certificate_url(&returned).await.unwrap();
-    coach.write("workouts/2026-11-02", 1, b"bench 3x5").await.unwrap();
+    write(&coach, "workouts/2026-11-02", b"bench 3x5").await.unwrap();
 
     // Both apps quit; only their saved bytes remain, encrypted.
     let key = StorageKey::generate();
@@ -33,11 +34,11 @@ async fn saved_state_survives_a_restart() {
     assert!(AzaApp::open(&coach_saved, &key).is_err(), "a saved client isn't an aza app");
     assert!(Client::open(&phone_saved, &key).is_err());
 
-    let mut coach = Client::open(&coach_saved, &key).unwrap();
+    let coach = Client::open(&coach_saved, &key).unwrap();
     assert_eq!(coach.identity().unwrap(), id);
     assert!(coach.log().is_some(), "the log is there offline");
-    assert_eq!(coach.read_all().await.unwrap()[0].data, b"bench 3x5");
-    coach.write("workouts/2026-11-02", 2, b"bench 3x5, rows 3x8").await.unwrap();
+    assert_eq!(read(&coach).await.unwrap()["workouts/2026-11-02"], b"bench 3x5");
+    write(&coach, "workouts/2026-11-02", b"bench 3x5, rows 3x8").await.unwrap();
 
     let mut phone = AzaApp::open(&phone_saved, &key).unwrap();
     assert_eq!(phone.identity, id);
@@ -48,7 +49,7 @@ async fn saved_state_survives_a_restart() {
     let (mut game, req) = Client::new("coolgame.com", &[SIGN_IN], "https://coolgame.com/aza").unwrap();
     game.receive_certificate_url(&phone.approve_url(&req.approve_url()).await.unwrap()).await.unwrap();
     phone.replace_data_secret().await.unwrap();
-    assert_eq!(coach.read_all().await.unwrap()[0].data, b"bench 3x5, rows 3x8");
+    assert_eq!(read(&coach).await.unwrap()["workouts/2026-11-02"], b"bench 3x5, rows 3x8");
 
     // A saved client that never got its certificate loads too, ready to finish signing in.
     let (pending, _) = Client::new("coach.aza.network", &[SIGN_IN], "https://coach.aza.network/aza").unwrap();

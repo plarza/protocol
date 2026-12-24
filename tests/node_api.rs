@@ -6,7 +6,9 @@ use aza::crypto::{Hash, SigningKey, sha256};
 use aza::data::contact_tag;
 use aza::message::InboxItem;
 use aza::node::{Inbox, NodeClient, Signer, auth_message};
+use aza::journal::Appended;
 use aza::{Error, Value};
+use aza_tests::{read, write};
 
 async fn client(app: &mut AzaApp, id: &str, scopes: &[&str]) -> Client {
     let (mut c, req) = Client::new(id, scopes, &format!("https://{id}/aza")).unwrap();
@@ -94,17 +96,16 @@ async fn aza_auth_rejects_wrong_host_stale_time_and_replays() {
 async fn scopes_decide_what_clients_may_do() {
     let node = aza_tests::node().await;
     let mut app = AzaApp::create(&node, "A", 6).await.unwrap();
-    let mut reader = client(&mut app, "notes.example", &[READ]).await;
+    let reader = client(&mut app, "notes.example", &[READ]).await;
     let mut writer = client(&mut app, "notes.example", &[READ, WRITE]).await;
-    let mut other_app = client(&mut app, "other.example", &[READ, WRITE]).await;
-    writer.write("a", 1, b"one").await.unwrap();
-    assert_eq!(reader.read_all().await.unwrap()[0].data, b"one");
-    assert!(matches!(reader.write("a", 2, b"two").await, Err(Error::Refused(_))));
-    // The node refuses it too, whatever the client tries.
+    let other_app = client(&mut app, "other.example", &[READ, WRITE]).await;
+    write(&writer, "a", b"one").await.unwrap();
+    assert_eq!(read(&reader).await.unwrap()["a"], b"one");
+    assert_eq!(status(write(&reader, "a", b"two").await.unwrap_err()), 403);
     let junk =
         aza::data::SyncItem::seal(app.identity, "notes.example", "a", 2, app.log().current_secret(), &[0; 32], b"two");
     assert_eq!(status(app.node().put_sync(&junk, &reader.signer().unwrap()).await.unwrap_err()), 403);
-    assert!(other_app.read_all().await.unwrap().is_empty(), "a client sees only its own app");
+    assert!(read(&other_app).await.unwrap().is_empty(), "a client sees only its own app");
     // A client can't publish without `publish`, and can't sign in without `sign-in`.
     assert!(writer.publish("x", Some("y".into())).await.is_err());
     // Write implies read: such a request is refused before it reaches the aza app.
@@ -112,7 +113,7 @@ async fn scopes_decide_what_clients_may_do() {
     // Revoking a client stops it at once.
     let fp = writer.fingerprint();
     app.revoke_client(&fp).await.unwrap();
-    let err = writer.read_all().await.unwrap_err();
+    let err = read(&writer).await.unwrap_err();
     assert!(matches!(err, Error::Node { status: 403, .. }), "{err:?}");
     assert!(!app.approvals().await.unwrap().iter().any(|c| c.client_fp() == fp));
     // A signed-out device can't make requests either.
@@ -129,30 +130,30 @@ async fn scopes_decide_what_clients_may_do() {
 async fn writes_need_the_current_secret_and_the_next_version() {
     let node = aza_tests::node().await;
     let mut app = AzaApp::create(&node, "A", 6).await.unwrap();
-    let mut c = client(&mut app, "notes.example", &[READ, WRITE]).await;
-    c.write("n", 1, b"v1").await.unwrap();
-    assert_eq!(status(c.write("n", 3, b"v3").await.unwrap_err()), 409);
-    // After the master replaces the data secret, the item is re-encrypted and old-secret writes
-    // are refused.
-    let old = app.log().current_secret();
-    let old_secret = app.data_secret(&old).await.unwrap();
+    let c = client(&mut app, "notes.example", &[READ, WRITE]).await;
+    let (app_id, c_node) = (app.identity, app.node().clone());
+    write(&c, "batch", b"in the journal").await.unwrap();
+    let signer = c.signer().unwrap();
+    let old_secret = app.data_secret(&app.log().current_secret()).await.unwrap();
+    let seal = |version, secret, app_key: &Hash, data: &[u8]| {
+        aza::data::SyncItem::seal(app_id, "notes.example", "n", version, secret, app_key, data)
+    };
+    let old_key = aza::data::app_key(&old_secret, "notes.example");
+    let first = app.log().current_secret();
+    c_node.put_sync(&seal(1, first, &old_key, b"v1"), &signer).await.unwrap();
+    assert_eq!(status(c_node.put_sync(&seal(3, first, &old_key, b"v3"), &signer).await.unwrap_err()), 409);
+    // After the master replaces the data secret, everything is sealed again and old-secret
+    // writes are refused.
     let new = app.replace_data_secret().await.unwrap();
-    assert_ne!(old, new);
-    let items = c.read_all().await.unwrap();
-    assert_eq!(items[0].data, b"v1");
-    assert_eq!(items[0].version, 2);
-    let stale = aza::data::SyncItem::seal(
-        app.identity,
-        "notes.example",
-        "n",
-        3,
-        old,
-        &aza::data::app_key(&old_secret, "notes.example"),
-        b"x",
-    );
-    let signer = Signer { identity: app.identity, by: app.device().id, key: app.device().key.clone() };
-    assert_eq!(status(app.node().put_sync(&stale, &signer).await.unwrap_err()), 409);
-    c.write("n", 3, b"v3").await.unwrap();
+    assert_ne!(first, new);
+    let items = c_node.get_sync(&app_id, "notes.example", 0, &signer).await.unwrap().items;
+    assert_eq!((items[0].version, items[0].secret), (2, new));
+    let all = read(&c).await.unwrap();
+    assert_eq!((&all["n"][..], &all["batch"][..]), (&b"v1"[..], &b"in the journal"[..]));
+    assert_eq!(status(c_node.put_sync(&seal(3, first, &old_key, b"x"), &signer).await.unwrap_err()), 409);
+    let new_key = aza::data::app_key(&app.data_secret(&new).await.unwrap(), "notes.example");
+    c_node.put_sync(&seal(3, new, &new_key, b"v3"), &signer).await.unwrap();
+    assert_eq!(read(&c).await.unwrap()["n"], b"v3");
     // A non-master can't replace the secret.
     app.forget_master();
     assert!(app.replace_data_secret().await.is_err());
@@ -162,11 +163,11 @@ async fn writes_need_the_current_secret_and_the_next_version() {
 async fn storage_limits_never_block_the_change_log() {
     let node = aza_tests::node_with(|c| c.quota = 60_000).await;
     let mut app = AzaApp::create(&node, "A", 6).await.unwrap();
-    let mut c = client(&mut app, "notes.example", &[READ, WRITE]).await;
+    let c = client(&mut app, "notes.example", &[READ, WRITE]).await;
     let big = vec![7u8; 30_000];
-    c.write("big", 1, &big).await.unwrap();
-    let err = c.write("bigger", 1, &big).await.unwrap_err();
-    assert_eq!(status(err), 413);
+    write(&c, "big", &big).await.unwrap();
+    assert_eq!(write(&c, "bigger", &big).await.unwrap(), Appended::Full);
+    assert_eq!(read(&c).await.unwrap().len(), 1, "a full account is still read");
     let pairing = Pairing::start(&node, "B").await.unwrap();
     let b = app.approve_pairing(&pairing.qr).await;
     let b = match b {
@@ -243,8 +244,8 @@ async fn moving_home_keeps_everything_and_clients_follow() {
     let new = aza_tests::node().await;
     let mut a = AzaApp::create(&old, "A", 6).await.unwrap();
     a.set_name("mover").await.unwrap();
-    let mut notes = client(&mut a, "notes.example", &[READ, WRITE]).await;
-    notes.write("todo", 1, b"move house").await.unwrap();
+    let notes = client(&mut a, "notes.example", &[READ, WRITE]).await;
+    write(&notes, "todo", b"move house").await.unwrap();
     let mut posts = client(&mut a, "plarza.com", &[SIGN_IN, PUBLISH]).await;
     posts.publish("posts/1", Some("before the move".into())).await.unwrap();
     let mut msgs = client(&mut a, "messenger.example", &[RECEIVE]).await;
@@ -253,8 +254,8 @@ async fn moving_home_keeps_everything_and_clients_follow() {
     assert_eq!(a.log().home().as_deref(), Some(new.as_str()));
     assert_eq!(a.node().url, new);
     // Clients whose certificate names the old node follow the latest set-home.
-    assert_eq!(notes.read_all().await.unwrap()[0].data, b"move house");
-    notes.write("todo", 2, b"done").await.unwrap();
+    assert_eq!(read(&notes).await.unwrap()["todo"], b"move house");
+    write(&notes, "todo", b"done").await.unwrap();
     let new_nc = NodeClient::new(&new).unwrap();
     assert!(new_nc.get_profile(&a.identity).await.unwrap().iter().any(|p| p.name() == Some("mover")));
     let records = client::read_records(&old, &a.identity, "plarza.com").await.unwrap();
@@ -385,8 +386,8 @@ async fn pairing_keeps_only_the_first_reply_and_checks_the_keys() {
 async fn a_master_backup_restores_an_identity_after_every_device_is_lost() {
     let node = aza_tests::node().await;
     let mut a = AzaApp::create(&node, "lost phone", 6).await.unwrap();
-    let mut notes = client(&mut a, "notes.example", &[READ, WRITE]).await;
-    notes.write("n", 1, b"keep me").await.unwrap();
+    let notes = client(&mut a, "notes.example", &[READ, WRITE]).await;
+    write(&notes, "n", b"keep me").await.unwrap();
     let file = a.backup_master("pw").unwrap();
     let id = a.identity;
     drop(a);
@@ -425,8 +426,8 @@ async fn a_device_signs_itself_out_and_the_others_take_over() {
     mac.upkeep().await.unwrap();
     let mut plarza = client(&mut phone, "plarza.com", &[SIGN_IN, PUBLISH]).await;
     plarza.publish("posts/a", Some(Value::from("hello"))).await.unwrap();
-    let mut notes = client(&mut mac, "notes.example", &[READ, WRITE]).await;
-    notes.write("n", 1, b"kept").await.unwrap();
+    let notes = client(&mut mac, "notes.example", &[READ, WRITE]).await;
+    write(&notes, "n", b"kept").await.unwrap();
 
     // With the master backed up and off it, the iPhone signs itself out, endorsing the posts
     // made through its approvals.
@@ -447,7 +448,7 @@ async fn a_device_signs_itself_out_and_the_others_take_over() {
     assert_eq!(profile.by, mac.device().id);
     let secret = mac.log().current_secret();
     mac.data_secret(&secret).await.unwrap();
-    assert_eq!(notes.read_all().await.unwrap()[0].data, b"kept");
+    assert_eq!(read(&notes).await.unwrap()["n"], b"kept");
     // And a fresh Mac session still opens the data secret.
     let key = aza::saved::StorageKey::generate();
     let mut again = AzaApp::open(&mac.seal(&key), &key).unwrap();
@@ -460,8 +461,8 @@ async fn the_last_device_signs_out_and_its_backup_brings_everything_back() {
     let node = aza_tests::node().await;
     let mut phone = AzaApp::create(&node, "iPhone", 6).await.unwrap();
     phone.set_name("aiden").await.unwrap();
-    let mut notes = client(&mut phone, "notes.example", &[READ, WRITE]).await;
-    notes.write("n", 1, b"kept").await.unwrap();
+    let notes = client(&mut phone, "notes.example", &[READ, WRITE]).await;
+    write(&notes, "n", b"kept").await.unwrap();
     let file = phone.backup_master("pw").unwrap();
     // Still holding the master, the iPhone signs itself out and hands its work to the master.
     let phone_id = phone.device().id;
@@ -474,9 +475,9 @@ async fn the_last_device_signs_out_and_its_backup_brings_everything_back() {
     let secret = restored.log().current_secret();
     restored.data_secret(&secret).await.unwrap();
     // Approvals the iPhone signed ended with it; signing in again reads the same data.
-    assert!(notes.read_all().await.is_err());
-    let mut notes = client(&mut restored, "notes.example", &[READ, WRITE]).await;
-    assert_eq!(notes.read_all().await.unwrap()[0].data, b"kept");
+    assert!(read(&notes).await.is_err());
+    let notes = client(&mut restored, "notes.example", &[READ, WRITE]).await;
+    assert_eq!(read(&notes).await.unwrap()["n"], b"kept");
 }
 
 #[tokio::test(flavor = "multi_thread")]

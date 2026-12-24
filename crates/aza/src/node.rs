@@ -6,6 +6,10 @@ use crate::change::Change;
 use crate::crypto::{self, Hash, SigningKey, sha256};
 use crate::data::{Envelope, SyncItem};
 use crate::error::{Error, Result};
+#[cfg(feature = "client")]
+use crate::journal::{
+    self, ChunkInfo, KeepRequest, Outcome, Place, Portion, Rewrite, SnapshotRequest, SyncReply, SyncRequest,
+};
 use crate::message::{InboxItem, KeyPackage};
 use crate::profile::Profile;
 use crate::record::Record;
@@ -69,6 +73,10 @@ pub struct Signer {
 
 /// The array an `aza-auth` signature covers.
 pub fn auth_message(host: &str, method: &str, path: &str, time: u64, nonce: &[u8], body: &[u8]) -> Vec<u8> {
+    auth_message_for(host, method, path, time, nonce, sha256(body))
+}
+
+fn auth_message_for(host: &str, method: &str, path: &str, time: u64, nonce: &[u8], body: Hash) -> Vec<u8> {
     Value::Array(vec![
         "aza auth v1".into(),
         host.into(),
@@ -76,7 +84,7 @@ pub fn auth_message(host: &str, method: &str, path: &str, time: u64, nonce: &[u8
         path.into(),
         time.into(),
         nonce.to_vec().into(),
-        sha256(body).into(),
+        body.into(),
     ])
     .to_bytes()
 }
@@ -118,8 +126,9 @@ impl Auth {
         })
     }
 
-    pub fn verify(&self, key: &[u8], host: &str, method: &str, path: &str, body: &[u8]) -> bool {
-        crypto::verify(key, &auth_message(host, method, path, self.time, &self.nonce, body), &self.sig)
+    /// Whether `key` signed this request, whose body has the hash `body`.
+    pub fn verify(&self, key: &[u8], host: &str, method: &str, path: &str, body: Hash) -> bool {
+        crypto::verify(key, &auth_message_for(host, method, path, self.time, &self.nonce, body), &self.sig)
     }
 }
 
@@ -203,12 +212,16 @@ pub struct Export {
     pub inbox: Vec<(Inbox, InboxItem)>,
     /// (tag, client key fingerprint, key package)
     pub key_packages: Vec<(Hash, Hash, KeyPackage)>,
+    /// The apps with items or journals, when those are fetched apart (`GET export …?journals=1`).
+    pub apps: Vec<String>,
 }
 
 impl Export {
     pub fn to_value(&self) -> Value {
         let arr = |v: Vec<Value>| Value::Array(v);
-        Value::map([
+        let apps = (!self.apps.is_empty())
+            .then(|| ("apps", arr(self.apps.iter().map(|a| a.as_str().into()).collect())));
+        let fields = [
             ("log", arr(self.log.iter().map(|c| c.to_value().clone()).collect())),
             ("sync", arr(self.sync.iter().map(SyncItem::to_value).collect())),
             ("envelopes", arr(self.envelopes.iter().map(|e| e.to_value().clone()).collect())),
@@ -250,7 +263,8 @@ impl Export {
                     })
                     .collect()),
             ),
-        ])
+        ];
+        Value::map(fields.into_iter().chain(apps))
     }
 
     pub fn from_value(v: &Value) -> Result<Export> {
@@ -302,6 +316,13 @@ impl Export {
                     ))
                 })
                 .collect::<Result<_>>()?,
+            apps: match v.get("apps") {
+                None => Vec::new(),
+                Some(a) => a
+                    .as_array()
+                    .and_then(|a| a.iter().map(|a| a.as_text().map(str::to_string)).collect())
+                    .ok_or_else(bad)?,
+            },
         })
     }
 }
@@ -419,6 +440,25 @@ impl NodeClient {
         Ok(NodeClient { url: url.to_string(), host: host_of(url)? })
     }
 
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        signer: Option<&Signer>,
+    ) -> reqwest::RequestBuilder {
+        let full = format!("{API}{path}");
+        let mut req = http().request(method.clone(), format!("{}{full}", self.url));
+        if let Some(s) = signer {
+            req = req.header("aza-auth", Auth::header(s, &self.host, method.as_str(), &full, &body));
+        }
+        if !body.is_empty() {
+            req = req.header("content-type", content_type).body(body);
+        }
+        req
+    }
+
     async fn call(
         &self,
         method: reqwest::Method,
@@ -426,27 +466,29 @@ impl NodeClient {
         body: Option<Value>,
         signer: Option<&Signer>,
     ) -> Result<Option<Value>> {
-        let full = format!("{API}{path}");
         let body = body.map(|b| b.to_bytes()).unwrap_or_default();
-        let mut req = http().request(method.clone(), format!("{}{full}", self.url));
-        if !body.is_empty() {
-            req = req.header("content-type", "application/cbor").body(body.clone());
-        }
-        if let Some(s) = signer {
-            req = req.header("aza-auth", Auth::header(s, &self.host, method.as_str(), &full, &body));
-        }
-        let resp = req.send().await?;
+        let resp = self.request(method, &path, body, "application/cbor", signer).send().await?;
+        Self::answer(resp).await
+    }
+
+    async fn failed(resp: reqwest::Response) -> Error {
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        let message = Value::from_bytes(&bytes)
+            .and_then(|v| v.get("error").and_then(Value::as_text).map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+        Error::Node { status, message }
+    }
+
+    async fn answer(resp: reqwest::Response) -> Result<Option<Value>> {
         let status = resp.status();
-        let bytes = resp.bytes().await?;
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !status.is_success() {
-            let message = Value::from_bytes(&bytes)
-                .and_then(|v| v.get("error").and_then(Value::as_text).map(str::to_string))
-                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
-            return Err(Error::Node { status: status.as_u16(), message });
+            return Err(Self::failed(resp).await);
         }
+        let bytes = resp.bytes().await?;
         if bytes.is_empty() {
             return Ok(Some(Value::null()));
         }
@@ -494,15 +536,22 @@ impl NodeClient {
         Self::list(self.get(format!("log/{}", hex(identity)), None).await?, |c| Change::from_value(c.clone()))
     }
 
+    /// The change log, or nothing if it is the one whose `log_digest` is `have`.
+    pub async fn get_log_if_new(&self, identity: &Hash, have: &Hash) -> Result<Vec<Change>> {
+        let path = format!("log/{}?have={}", hex(identity), hex(have));
+        Self::list(self.get(path, None).await?, |c| Change::from_value(c.clone()))
+    }
+
     pub async fn post_log(&self, identity: &Hash, changes: &[Change]) -> Result<()> {
         let body = Value::Array(changes.iter().map(|c| c.to_value().clone()).collect());
         self.send(reqwest::Method::POST, format!("log/{}", hex(identity)), body, None).await?;
         Ok(())
     }
 
+    /// Everything but journals and items, whose apps it lists: `get_portion` has those.
     pub async fn get_export(&self, identity: &Hash, signer: &Signer) -> Result<Export> {
         let v = self
-            .get(format!("export/{}", hex(identity)), Some(signer))
+            .get(format!("export/{}?journals=1", hex(identity)), Some(signer))
             .await?
             .ok_or(Error::NotFound("export".into()))?;
         Export::from_value(&v)
@@ -524,6 +573,95 @@ impl NodeClient {
         let path = format!("sync/{}/{}/{}", hex(&item.identity), item.app, encode_name(&item.name));
         self.send(reqwest::Method::PUT, path, item.to_value(), Some(signer)).await?;
         Ok(())
+    }
+
+    // Journals.
+
+    fn journal_path(kind: &str, at: Place) -> String {
+        format!("{kind}/{}/{}", hex(&at.identity), at.app)
+    }
+
+    pub async fn post_journal(&self, at: Place<'_>, request: &SyncRequest, signer: &Signer) -> Result<SyncReply> {
+        let path = Self::journal_path("journal", at);
+        SyncReply::from_value(&self.send(reqwest::Method::POST, path, request.to_value(), Some(signer)).await?)
+    }
+
+    /// The answer to a watch, whose body goes on for as long as the watch does.
+    pub async fn watch_journal(&self, at: Place<'_>, since: u64, signer: &Signer) -> Result<reqwest::Response> {
+        let path = format!("{}/watch?since={since}", Self::journal_path("journal", at));
+        let req = self.request(reqwest::Method::GET, &path, Vec::new(), "", Some(signer));
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = req.timeout(std::time::Duration::from_secs(1 << 30));
+        let resp = req.send().await?;
+        if resp.status().is_success() { Ok(resp) } else { Err(Self::failed(resp).await) }
+    }
+
+    /// Stores a snapshot, or names the chunks the node lacks for it; the inner error is why the
+    /// node wouldn't take it at all.
+    pub async fn post_snapshot(
+        &self,
+        at: Place<'_>,
+        request: &SnapshotRequest,
+        signer: &Signer,
+    ) -> Result<std::result::Result<Vec<Hash>, Outcome>> {
+        let path = Self::journal_path("snapshots", at);
+        let v = self.send(reqwest::Method::POST, path, request.to_value(), Some(signer)).await?;
+        match v.get("refused") {
+            Some(o) => Ok(Err(Outcome::from_value(o).ok_or(Error::Malformed("snapshot answer"))?)),
+            None => Ok(Ok(journal::missing_from(&v)?)),
+        }
+    }
+
+    /// Stores a chunk, for a file or else for a snapshot about to be stored.
+    pub async fn put_chunk(
+        &self,
+        at: Place<'_>,
+        name: &Hash,
+        ciphertext: Vec<u8>,
+        file: bool,
+        signer: &Signer,
+    ) -> Result<()> {
+        let path = format!("{}/{}{}", Self::journal_path("chunks", at), hex(name), if file { "?file=1" } else { "" });
+        let req = self.request(reqwest::Method::PUT, &path, ciphertext, "application/octet-stream", Some(signer));
+        Self::answer(req.send().await?).await?.ok_or(Error::NotFound(path)).map(drop)
+    }
+
+    pub async fn get_chunk(&self, at: Place<'_>, name: &Hash, signer: &Signer) -> Result<Vec<u8>> {
+        let path = format!("{}/{}", Self::journal_path("chunks", at), hex(name));
+        let resp = self.request(reqwest::Method::GET, &path, Vec::new(), "", Some(signer)).send().await?;
+        match resp.status() {
+            s if s.is_success() => Ok(resp.bytes().await?.into()),
+            reqwest::StatusCode::NOT_FOUND => Err(Error::NotFound("chunk".into())),
+            _ => Err(Self::failed(resp).await),
+        }
+    }
+
+    /// Every chunk held for an app.
+    pub async fn get_chunks(&self, at: Place<'_>, signer: &Signer) -> Result<Vec<ChunkInfo>> {
+        Self::list(self.get(Self::journal_path("chunks", at), Some(signer)).await?, ChunkInfo::from_value)
+    }
+
+    /// Keeps and drops chunks for files; returns those to keep that the node lacks.
+    pub async fn post_chunks(&self, at: Place<'_>, request: &KeepRequest, signer: &Signer) -> Result<Vec<Hash>> {
+        let path = Self::journal_path("chunks", at);
+        journal::missing_from(&self.send(reqwest::Method::POST, path, request.to_value(), Some(signer)).await?)
+    }
+
+    /// Part of a journal as the node holds it, for moving it or writing it again.
+    pub async fn get_portion(&self, at: Place<'_>, since: u64, signer: &Signer) -> Result<Portion> {
+        let path = format!("{}?since={since}", Self::journal_path("export", at));
+        let v = self.get(path.clone(), Some(signer)).await?;
+        Portion::from_value(&v.ok_or(Error::NotFound(path))?)
+    }
+
+    pub async fn post_portion(&self, at: Place<'_>, portion: &Portion, signer: &Signer) -> Result<()> {
+        let path = Self::journal_path("import", at);
+        self.send(reqwest::Method::POST, path, portion.to_value(), Some(signer)).await.map(drop)
+    }
+
+    pub async fn post_rewrite(&self, at: Place<'_>, rewrite: &Rewrite, signer: &Signer) -> Result<()> {
+        let path = Self::journal_path("rewrite", at);
+        self.send(reqwest::Method::POST, path, rewrite.to_value(), Some(signer)).await.map(drop)
     }
 
     // Certificates and envelopes.

@@ -1,10 +1,14 @@
 //! An aza node (section 11): stores change logs, sync data, envelopes, certificates, profile
 //! records, public records, blobs, tag bindings, registrations, inbox items and key packages,
-//! and answers the node API under `/aza/v1/`.
+//! app journals and chunks, and answers the node API under `/aza/v1/`.
 //!
-//! Each request runs under the one store lock, in one transaction, so what a handler checks is
-//! still true when it writes.
+//! A request that writes runs alone, in one transaction, so what a handler checks is still true
+//! when it writes. One that only reads runs beside it, on the database as it was at one moment.
+mod chunks;
+mod journal;
+mod raw;
 pub mod store;
+mod watch;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -18,13 +22,14 @@ use aza::change::{Body, Change};
 use aza::crypto::{self, Hash, sha256};
 use aza::data::{Envelope, SyncItem};
 use aza::identity::Identity;
+use aza::journal::{SyncRequest, log_digest};
 use aza::message::{InboxItem, KeyPackage};
 use aza::node::{Auth, Export, Inbox, PairingKeys, TagBinding, decode_name, error_body, parse_hex32};
 use aza::profile::Profile;
 use aza::record::{InclusionProof, Record};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use store::{Binding, Store};
+use std::sync::{Arc, Mutex, OnceLock};
+use store::{Binding, Db, Store};
 
 pub fn now() -> u64 {
     aza::change::now()
@@ -34,6 +39,10 @@ pub fn now() -> u64 {
 pub const MAX_INBOX_ITEM: usize = 1 << 20;
 /// How many identities' logs the node keeps read in memory.
 const CACHED_LOGS: usize = 1024;
+/// How many certificates it remembers having checked.
+const CACHED_CERTS: usize = 1 << 14;
+/// How often nonces are saved when nothing else is, in seconds.
+const SAVE_NONCES: u64 = 64;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -48,7 +57,9 @@ pub struct Config {
     pub quota: u64,
     /// Bytes of inbox items per identity, which strangers write.
     pub inbox_quota: u64,
-    /// The most bytes the whole database may take: past it the node refuses anything that
+    /// Bytes of chunks (section 9) per identity: files and snapshots.
+    pub file_quota: u64,
+    /// The most bytes the whole database and all chunks may take: past it the node refuses anything that
     /// stores more, from anyone, except changes to logs it holds, so a device can always be
     /// signed out. It keeps serving reads and deletes.
     pub max_total: Option<u64>,
@@ -62,6 +73,7 @@ impl Config {
             min_work: aza::work::MIN_WORK,
             quota: 100_000_000,
             inbox_quota: 100_000_000,
+            file_quota: 1 << 33,
             max_total: None,
         }
     }
@@ -70,8 +82,62 @@ impl Config {
 pub struct Node {
     config: Config,
     host: String,
-    store: Mutex<Store>,
-    logs: Mutex<HashMap<Hash, (u64, Arc<Identity>)>>,
+    store: Store,
+    logs: Mutex<HashMap<Hash, Arc<Held>>>,
+    /// Whether certificates pass checks 1 to 3, by the hash of each and for the log whose digest
+    /// is beside the answer.
+    certs: Mutex<HashMap<Hash, (Hash, bool)>>,
+    nonces: Mutex<Nonces>,
+    watches: watch::Watches,
+}
+
+/// An identity's change log, read.
+struct Held {
+    count: u64,
+    digest: Hash,
+    log: Arc<Identity>,
+}
+
+/// The `aza-auth` nonces used lately, which the database keeps too, so a restart doesn't make a
+/// captured request usable again. A request that writes stores its nonce with what it writes;
+/// one that only reads leaves it for the next that writes, or for `flush`.
+#[derive(Default)]
+struct Nonces {
+    used: HashMap<[u8; 16], u64>,
+    unsaved: Vec<([u8; 16], u64)>,
+    swept: u64,
+}
+
+impl Nonces {
+    /// False if the nonce was used already.
+    fn take(&mut self, nonce: [u8; 16], now: u64) -> bool {
+        if now >= self.swept + CLOCK_SKEW {
+            self.used.retain(|_, expires| *expires >= now);
+            self.swept = now;
+        }
+        let expires = now + 2 * CLOCK_SKEW;
+        if self.used.get(&nonce).is_some_and(|e| *e >= now) {
+            return false;
+        }
+        self.used.insert(nonce, expires);
+        self.unsaved.push((nonce, expires));
+        true
+    }
+}
+
+/// What a request is answered with.
+enum Reply {
+    Value(Value),
+    /// Encoded already.
+    Cbor(Vec<u8>),
+    /// A chunk's bytes, as they are.
+    Octets(Vec<u8>),
+}
+
+impl From<Value> for Reply {
+    fn from(v: Value) -> Reply {
+        Reply::Value(v)
+    }
 }
 
 /// Why a request failed.
@@ -84,6 +150,10 @@ pub enum Fail {
     Conflict(String),
     TooLarge(String),
     Internal(String),
+    /// Fails as inside, and undoes what the request wrote.
+    Undo(Box<Fail>),
+    /// The request turned out to write: it is run again where it can.
+    Writes,
 }
 
 type R<T> = Result<T, Fail>;
@@ -147,9 +217,16 @@ struct Req {
     query: HashMap<String, String>,
     auth: Option<String>,
     body: Bytes,
+    body_hash: OnceLock<Hash>,
+    /// Whether the signature is valid for a key, worked out before the database is held.
+    verified: OnceLock<(Vec<u8>, bool)>,
 }
 
 impl Req {
+    fn body_hash(&self) -> Hash {
+        *self.body_hash.get_or_init(|| sha256(&self.body))
+    }
+
     fn since(&self) -> R<u64> {
         match self.query.get("since") {
             None => Ok(0),
@@ -181,12 +258,12 @@ fn app_seg(s: &str) -> R<String> {
     if aza::certificate::is_app_id(s) { Ok(s.into()) } else { Err(bad("app ID")) }
 }
 
-fn values(rows: Vec<Vec<u8>>) -> Value {
-    Value::Array(rows.iter().filter_map(|r| Value::from_bytes(r)).collect())
+fn values(rows: Vec<Vec<u8>>) -> Reply {
+    Reply::Cbor(raw::array(&rows))
 }
 
-fn page(rows: Vec<Vec<u8>>, counter: u64) -> Value {
-    Value::map([("items", values(rows)), ("counter", counter.into())])
+fn page(rows: Vec<Vec<u8>>, counter: u64) -> Reply {
+    Reply::Cbor(raw::map(vec![("items", raw::array(&rows)), ("counter", raw::uint(counter))]))
 }
 
 fn parse_all<T>(rows: Vec<Vec<u8>>, parse: impl Fn(Value) -> aza::Result<T>) -> Vec<T> {
@@ -209,39 +286,107 @@ fn changes_or_none(log: R<Arc<Identity>>) -> R<Vec<Change>> {
 impl Node {
     pub fn new(config: Config) -> Result<Arc<Node>, String> {
         let host = aza::node::host_of(&config.url).map_err(|e| e.to_string())?;
-        let store = Store::open(config.db.as_deref()).map_err(|e| e.to_string())?;
-        Ok(Arc::new(Node { config, host, store: Mutex::new(store), logs: Default::default() }))
+        let store = Store::open(config.db.as_deref())?;
+        let used = store.writer().nonces(now()).map_err(|e| e.to_string())?;
+        let used = used.into_iter().filter_map(|(n, e)| Some((n.try_into().ok()?, e))).collect();
+        let node = Node {
+            config,
+            host,
+            store,
+            logs: Default::default(),
+            certs: Default::default(),
+            nonces: Mutex::new(Nonces { used, ..Default::default() }),
+            watches: Default::default(),
+        };
+        chunks::sweep(&node.store.files);
+        Ok(Arc::new(node))
     }
 
-    fn store(&self) -> std::sync::MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    fn nonces(&self) -> std::sync::MutexGuard<'_, Nonces> {
+        self.nonces.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the node is past `max_total`.
+    fn full(&self, s: &Db) -> R<bool> {
+        Ok(match self.config.max_total {
+            None => false,
+            Some(max) => s.size()? + s.all_chunks()? >= max,
+        })
     }
 
     /// The identity's log as this node holds it, read again only when a change was added.
-    fn identity(&self, s: &Store, id: &Hash) -> R<Arc<Identity>> {
+    fn identity(&self, s: &Db, id: &Hash) -> R<Arc<Identity>> {
+        Ok(self.held(s, id)?.log.clone())
+    }
+
+    fn held(&self, s: &Db, id: &Hash) -> R<Arc<Held>> {
         let count = s.change_count(id)?;
         if count == 0 {
             return Err(Fail::NotFound);
         }
-        if let Some((n, log)) = self.logs.lock().unwrap().get(id)
-            && *n == count
+        if let Some(held) = self.logs.lock().unwrap().get(id)
+            && held.count == count
         {
-            return Ok(log.clone());
+            return Ok(held.clone());
         }
         let log = Arc::new(Identity::read(*id, parse_all(s.changes(id)?, Change::from_value))?);
+        let held = Arc::new(Held { count, digest: log_digest(log.changes()), log });
         let mut logs = self.logs.lock().unwrap();
         if logs.len() >= CACHED_LOGS
             && let Some(old) = logs.keys().next().copied()
         {
             logs.remove(&old);
         }
-        logs.insert(*id, (count, log.clone()));
-        Ok(log)
+        logs.insert(*id, held.clone());
+        Ok(held)
+    }
+
+    /// `Certificate::check`, worked out once for each certificate and log.
+    fn works(&self, digest: &Hash, identity: &Identity, c: &Certificate) -> bool {
+        let name = sha256(&c.to_bytes());
+        if let Some((log, ok)) = self.certs.lock().unwrap().get(&name)
+            && log == digest
+        {
+            return *ok;
+        }
+        let ok = c.check(identity).is_ok();
+        let mut certs = self.certs.lock().unwrap();
+        if certs.len() >= CACHED_CERTS {
+            certs.clear();
+        }
+        certs.insert(name, (*digest, ok));
+        ok
+    }
+
+    /// Works out whether a request's signature is valid, so that nothing waits for it. Which key
+    /// must have signed is settled for good by the ID the header names: both kinds are hashes.
+    fn verify_early(&self, req: &Req) {
+        let Some(a) = req.auth.as_deref().and_then(|h| Auth::parse(h).ok()) else { return };
+        let key = self.reading(|s| {
+            let identity = self.identity(s, &a.identity)?;
+            if let Some(device) = identity.device(&a.by) {
+                return Ok(device.key);
+            }
+            let certs = parse_all(s.certificates_of(&identity.id, &a.by)?, Certificate::from_value);
+            certs.into_iter().next().map(|c| c.client).ok_or(Fail::NotFound)
+        });
+        if let Ok(key) = key {
+            let ok = a.verify(&key, &self.host, req.method.as_str(), &req.path, req.body_hash());
+            let _ = req.verified.set((key, ok));
+        }
     }
 
     /// Checks the `aza-auth` header: its identity, time, nonce and signature, by a device of the
-    /// identity or a client whose certificate the node holds (or whose key is `client_key`).
-    fn authenticate(&self, s: &Store, req: &Req, identity: &Identity, client_key: Option<&[u8]>) -> R<Principal> {
+    /// identity or a client whose certificate the node holds (or whose key is `client_key`). To
+    /// `peek` leaves the nonce for the check that counts.
+    fn authenticate(
+        &self,
+        s: &Db,
+        req: &Req,
+        identity: &Identity,
+        client_key: Option<&[u8]>,
+        peek: bool,
+    ) -> R<Principal> {
         let header = req.auth.as_deref().ok_or_else(|| Fail::Unauthorized("aza-auth header required".into()))?;
         let a = Auth::parse(header).map_err(|_| Fail::Unauthorized("malformed aza-auth header".into()))?;
         if a.identity != identity.id {
@@ -251,7 +396,10 @@ impl Node {
         if a.time.abs_diff(t) > CLOCK_SKEW {
             return Err(Fail::Unauthorized("aza-auth time is off".into()));
         }
-        let verify = |key: &[u8]| a.verify(key, &self.host, req.method.as_str(), &req.path, &req.body);
+        let verify = |key: &[u8]| match req.verified.get() {
+            Some((k, ok)) if k == key => *ok,
+            _ => a.verify(key, &self.host, req.method.as_str(), &req.path, req.body_hash()),
+        };
         let principal = if let Some(key) = client_key {
             if crypto::fingerprint(key) != a.by || !verify(key) {
                 return Err(Fail::Unauthorized("aza-auth signature".into()));
@@ -270,8 +418,7 @@ impl Node {
             }
             Principal::Client { fp: a.by, certs }
         };
-        // Kept in the database, so a restart doesn't make a captured request usable again.
-        if !s.use_nonce(&a.nonce, t, t + 2 * CLOCK_SKEW)? {
+        if !peek && !self.nonces().take(a.nonce, t) {
             return Err(Fail::Unauthorized("aza-auth nonce reused".into()));
         }
         Ok(principal)
@@ -279,14 +426,32 @@ impl Node {
 
     /// Authenticates a request and checks whoever signed it may make it, by section 11.1's
     /// table (decided by the verified `aza_core::access`).
-    fn permit(&self, s: &Store, request: Request, req: &Req, identity: &Identity, scope: Scope) -> R<Principal> {
-        let p = self.authenticate(s, req, identity, None)?;
+    fn permit(&self, s: &Db, request: Request, req: &Req, identity: &Identity, scope: Scope) -> R<Principal> {
+        self.permit_unless(s, request, req, identity, scope, false)
+    }
+
+    /// `permit`, or with `peek` whether it would.
+    fn permit_unless(
+        &self,
+        s: &Db,
+        request: Request,
+        req: &Req,
+        identity: &Identity,
+        scope: Scope,
+        peek: bool,
+    ) -> R<Principal> {
+        let p = self.authenticate(s, req, identity, None, peek)?;
         let who = match &p {
             Principal::Device { id, current } => {
                 Who::Device { current: *current, ended: scope.ended == Some(id), holder: scope.holder == Some(id) }
             }
             Principal::Client { fp, certs } => {
-                let works = |c: &&Certificate| c.check(identity).is_ok();
+                let digest = match self.logs.lock().unwrap().get(&identity.id) {
+                    // The log this request is judged by, unless another was read meanwhile.
+                    Some(held) if std::ptr::eq(&*held.log, identity) => held.digest,
+                    _ => log_digest(identity.changes()),
+                };
+                let works = |c: &&Certificate| self.works(&digest, identity, c);
                 let has = match scope.app {
                     Some((app, needed)) => certs.iter().filter(works).any(|c| c.app == app && c.has(needed)),
                     None => scope.envelopes && certs.iter().filter(works).any(|c| c.has(READ) || c.has(RECEIVE)),
@@ -313,54 +478,141 @@ impl Node {
     }
 
     /// `permit` for requests where only the identity's own devices and the request kind matter.
-    fn permit_device(&self, s: &Store, request: Request, req: &Req, id: &Hash) -> R<Hash> {
+    fn permit_device(&self, s: &Db, request: Request, req: &Req, id: &Hash) -> R<Hash> {
         let identity = self.identity(s, id)?;
         Ok(self.permit(s, request, req, &identity, Scope::default())?.by())
     }
 
-    fn check_quota(&self, s: &Store, identity: &Hash, removing: u64, adding: u64) -> R<()> {
+    fn check_quota(&self, s: &Db, identity: &Hash, removing: u64, adding: u64) -> R<()> {
         if s.usage(identity)?.saturating_sub(removing) + adding > self.config.quota {
             return Err(Fail::TooLarge("storage limit reached".into()));
         }
         Ok(())
     }
 
-    fn dispatch(&self, req: Req) -> R<Value> {
-        let s = self.store();
+    /// Runs `f` where it can only read, beside whatever else is running.
+    fn reading<T>(&self, f: impl FnOnce(&Db) -> R<T>) -> R<T> {
+        let s = self.store.reader();
+        s.begin_read()?;
+        let result = f(&s);
+        s.commit()?;
+        result
+    }
+
+    /// Runs `f` alone, in one transaction. Handlers check before they write, so a refused request
+    /// keeps what it wrote (a log upload keeps the changes the node may keep); only a storage
+    /// failure, or a handler that says so, undoes it.
+    fn writing<T>(&self, f: impl FnOnce(&Db) -> R<T>) -> R<T> {
+        let s = self.store.writer();
         s.begin()?;
-        let result = self.route(&s, &req);
-        // Handlers check before they write, so a refused request keeps what it wrote (a log
-        // upload keeps the changes the node may keep); only a storage failure undoes it.
-        if matches!(result, Err(Fail::Internal(_))) {
+        let unsaved = std::mem::take(&mut self.nonces().unsaved);
+        let result = f(&s).and_then(|done| self.save_nonces(&s, &unsaved).map(|()| done));
+        let after = |s: &Db| std::mem::take(&mut *s.after.borrow_mut());
+        if let Err(Fail::Internal(_) | Fail::Undo(_)) = result {
             s.rollback();
-        } else {
-            s.commit()?;
+            after(&s);
+            self.nonces().unsaved.extend(unsaved);
+            return result.map_err(|e| if let Fail::Undo(e) = e { *e } else { e });
+        }
+        if result.is_err() {
+            self.save_nonces(&s, &unsaved)?;
+        }
+        s.commit()?;
+        // Still alone, so a file that is unused now isn't one that was just stored again.
+        let after = after(&s);
+        for path in after.unused {
+            let _ = std::fs::remove_file(path);
+        }
+        drop(s);
+        for identity in after.logs {
+            self.watches.end(&identity);
+        }
+        for (identity, app, seq) in after.news {
+            self.watches.tell(&identity, &app, seq);
         }
         result
     }
 
-    fn route(&self, s: &Store, req: &Req) -> R<Value> {
+    /// Stores the nonces used since the last time, this request's own included.
+    fn save_nonces(&self, s: &Db, before: &[([u8; 16], u64)]) -> R<()> {
+        let own = std::mem::take(&mut self.nonces().unsaved);
+        for (nonce, expires) in before.iter().chain(&own) {
+            s.add_nonce(nonce, *expires)?;
+        }
+        s.forget_nonces(now())?;
+        Ok(())
+    }
+
+    /// Stores what is only in memory: before the process ends, and now and then until it does.
+    pub fn flush(&self) {
+        if !self.nonces().unsaved.is_empty()
+            && let Err(e) = self.writing(|_| Ok(()))
+        {
+            eprintln!("aza node: {e:?}");
+        }
+    }
+
+    fn dispatch(&self, req: Req) -> R<Reply> {
         let segs: Vec<&str> = req.segs.iter().map(String::as_str).collect();
+        let journal = match (&req.method, segs.as_slice()) {
+            (&Method::PUT, ["chunks", id, app, name]) => {
+                self.verify_early(&req);
+                return self.put_chunk(&hex_seg(id)?, &app_seg(app)?, &hex_seg(name)?, &req);
+            }
+            (&Method::POST, ["journal", _, _]) => Some(parsed(SyncRequest::from_value(&req.value()?))?),
+            _ => None,
+        };
+        let reads = match &journal {
+            Some(sync) => sync.append.is_none(),
+            // Handing out a key package removes it.
+            None => req.method == Method::GET && segs[0] != "keypackages",
+        };
+        if reads {
+            match self.reading(|s| self.route(s, &req, journal.as_ref())) {
+                Err(Fail::Writes) => {}
+                result => return result,
+            }
+        }
+        self.verify_early(&req);
+        self.writing(|s| self.route(s, &req, journal.as_ref()))
+    }
+
+    fn route(&self, s: &Db, req: &Req, journal: Option<&SyncRequest>) -> R<Reply> {
+        let segs: Vec<&str> = req.segs.iter().map(String::as_str).collect();
+        if let (Some(sync), ["journal", id, app]) = (journal, segs.as_slice()) {
+            return self.sync_journal(s, &hex_seg(id)?, &app_seg(app)?, req, sync);
+        }
         let to_held_log = matches!((&req.method, segs.as_slice()), (&Method::POST, ["log", id])
             if parse_hex32(id).is_some_and(|id| s.change_count(&id).is_ok_and(|n| n > 0)));
-        if let Some(max) = self.config.max_total
-            && matches!(req.method, Method::POST | Method::PUT)
-            && !to_held_log
-            && s.size()? >= max
-        {
+        if matches!(req.method, Method::POST | Method::PUT) && !to_held_log && self.full(s)? {
             return Err(Fail::TooLarge("this node is full".into()));
         }
         match (req.method.clone(), segs.as_slice()) {
             (Method::GET, ["log", id]) => {
-                let rows = s.changes(&hex_seg(id)?)?;
+                let id = hex_seg(id)?;
+                if let Some(have) = req.query.get("have")
+                    && parse_hex32(have) == Some(self.held(s, &id)?.digest)
+                {
+                    return Ok(values(Vec::new()));
+                }
+                let rows = s.changes(&id)?;
                 if rows.is_empty() { Err(Fail::NotFound) } else { Ok(values(rows)) }
             }
             (Method::POST, ["log", id]) => {
                 let changes = req.list("change list", |c| Change::from_value(c.clone()))?;
-                Ok(Value::map([("stored", self.store_changes(s, &hex_seg(id)?, changes)?.into())]))
+                Ok(Value::map([("stored", self.store_changes(s, &hex_seg(id)?, changes)?.into())]).into())
             }
             (Method::GET, ["export", id]) => self.get_export(s, &hex_seg(id)?, req),
             (Method::POST, ["import", id]) => self.post_import(s, &hex_seg(id)?, req),
+            (Method::GET, ["export", id, app]) => self.get_portion(s, &hex_seg(id)?, &app_seg(app)?, req),
+            (Method::POST, ["import", id, app]) => self.post_portion(s, &hex_seg(id)?, &app_seg(app)?, req),
+            (Method::POST, ["rewrite", id, app]) => self.post_rewrite(s, &hex_seg(id)?, &app_seg(app)?, req),
+            (Method::POST, ["snapshots", id, app]) => self.post_snapshot(s, &hex_seg(id)?, &app_seg(app)?, req),
+            (Method::GET, ["chunks", id, app]) => self.get_chunks(s, &hex_seg(id)?, &app_seg(app)?, req),
+            (Method::POST, ["chunks", id, app]) => self.post_chunks(s, &hex_seg(id)?, &app_seg(app)?, req),
+            (Method::GET, ["chunks", id, app, name]) => {
+                self.get_chunk(s, &hex_seg(id)?, &app_seg(app)?, &hex_seg(name)?, req)
+            }
             (Method::GET, ["sync", id, app]) => {
                 let (id, app) = (hex_seg(id)?, app_seg(app)?);
                 let identity = self.identity(s, &id)?;
@@ -399,14 +651,14 @@ impl Node {
                 if s.delete_inbox(&id, &inbox.segment(), &holder, &hex_seg(item)?)? == 0 {
                     return Err(Fail::NotFound);
                 }
-                Ok(Value::null())
+                Ok(Value::null().into())
             }
             (Method::PUT, ["registrations", id, tag]) => self.put_registration(s, &hex_seg(id)?, &hex_seg(tag)?, req),
             (Method::DELETE, ["registrations", id, tag, client]) => {
                 let id = hex_seg(id)?;
                 self.permit_device(s, Request::DeleteRegistration, req, &id)?;
                 s.delete_registration(&id, &hex_seg(tag)?, &hex_seg(client)?)?;
-                Ok(Value::null())
+                Ok(Value::null().into())
             }
             (Method::POST, ["keypackages", id, tag]) => self.post_key_packages(s, &hex_seg(id)?, &hex_seg(tag)?, req),
             (Method::GET, ["keypackages", id, tag]) => self.get_key_packages(s, &hex_seg(id)?, &hex_seg(tag)?),
@@ -414,11 +666,11 @@ impl Node {
                 let id = hex_seg(id)?;
                 self.permit_device(s, Request::DeleteKeyPackages, req, &id)?;
                 s.delete_key_packages(&id, &hex_seg(tag)?)?;
-                Ok(Value::null())
+                Ok(Value::null().into())
             }
             (Method::GET, ["profile", id]) => {
                 let identity = self.identity(s, &hex_seg(id)?)?;
-                Ok(Value::Array(current_profiles(s, &identity)?.iter().map(|p| p.to_value().clone()).collect()))
+                Ok(Value::Array(current_profiles(s, &identity)?.iter().map(|p| p.to_value().clone()).collect()).into())
             }
             (Method::PUT, ["profile", id]) => self.put_profile(s, &hex_seg(id)?, req),
             (Method::PUT, ["blobs", id, hash]) => {
@@ -431,24 +683,26 @@ impl Node {
                 }
                 self.check_quota(s, &id, 0, data.len() as u64)?;
                 s.put_blob(&id, &hash, data)?;
-                Ok(Value::null())
+                Ok(Value::null().into())
             }
-            (Method::GET, ["blobs", _, hash]) => Ok(Value::Bytes(s.blob(&hex_seg(hash)?)?.ok_or(Fail::NotFound)?)),
+            (Method::GET, ["blobs", _, hash]) => {
+                Ok(Value::Bytes(s.blob(&hex_seg(hash)?)?.ok_or(Fail::NotFound)?).into())
+            }
             (Method::DELETE, ["blobs", id, hash]) => {
                 let id = hex_seg(id)?;
                 self.permit_device(s, Request::DeleteBlob, req, &id)?;
                 s.delete_blob(&id, &hex_seg(hash)?)?;
-                Ok(Value::null())
+                Ok(Value::null().into())
             }
             (Method::POST, ["pairing"]) => {
                 let keys = parsed(PairingKeys::from_value(&req.value()?))?;
                 let id = aza::node::hex(&crypto::random::<16>());
                 s.add_pairing(&id, &keys.to_value().to_bytes(), now(), now() + 600)?;
-                Ok(Value::map([("url", format!("{}/aza/v1/pairing/{id}", self.config.url).into())]))
+                Ok(Value::map([("url", format!("{}/aza/v1/pairing/{id}", self.config.url).into())]).into())
             }
             (Method::GET, ["pairing", pid]) => {
                 let (keys, _) = s.pairing(pid, now())?.ok_or(Fail::NotFound)?;
-                Value::from_bytes(&keys).ok_or_else(|| Fail::Internal("stored pairing keys".into()))
+                Ok(Reply::Cbor(keys))
             }
             (Method::PUT, ["pairing", pid, "reply"]) => {
                 let v = req.value()?;
@@ -457,12 +711,11 @@ impl Node {
                 if s.set_pairing_reply(pid, &v.to_bytes())? == 0 {
                     return Err(Fail::Conflict("this pairing already has a reply".into()));
                 }
-                Ok(Value::null())
+                Ok(Value::null().into())
             }
             (Method::GET, ["pairing", pid, "reply"]) => {
                 let (_, reply) = s.pairing(pid, now())?.ok_or(Fail::NotFound)?;
-                Value::from_bytes(&reply.ok_or(Fail::NotFound)?)
-                    .ok_or_else(|| Fail::Internal("stored pairing reply".into()))
+                Ok(Reply::Cbor(reply.ok_or(Fail::NotFound)?))
             }
             (Method::PUT, ["tags", id, tag]) => {
                 let (id, tag) = (hex_seg(id)?, hex_seg(tag)?);
@@ -472,7 +725,7 @@ impl Node {
                 let current = v.get("current").and_then(Value::as_bool);
                 let (Some(app), Some(current)) = (app, current) else { return Err(bad("tag binding")) };
                 s.put_tag(&id, &tag, app, current, &device)?;
-                Ok(Value::null())
+                Ok(Value::null().into())
             }
             _ => Err(Fail::NotFound),
         }
@@ -482,7 +735,7 @@ impl Node {
 
     /// Keeps the uploaded changes with valid signatures; a new identity's work must meet the
     /// admission price.
-    fn store_changes(&self, s: &Store, id: &Hash, uploaded: Vec<Change>) -> R<u64> {
+    fn store_changes(&self, s: &Db, id: &Hash, uploaded: Vec<Change>) -> R<u64> {
         let existing = changes_or_none(self.identity(s, id))?;
         let min = if existing.is_empty() { self.config.min_work } else { aza::work::MIN_WORK };
         let held: HashSet<Hash> = existing.iter().map(Change::hash).collect();
@@ -515,12 +768,19 @@ impl Node {
         Ok(kept.len() as u64)
     }
 
-    fn get_export(&self, s: &Store, id: &Hash, req: &Req) -> R<Value> {
+    fn get_export(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         self.permit(s, Request::GetExport, req, &identity, Scope::default())?;
+        // Journals are fetched apart. An aza app that doesn't know them would leave them behind.
+        let apart = req.query.contains_key("journals");
+        if !apart && s.has_journals(id)? {
+            return Err(Fail::Conflict("this identity has journals: update the aza app to move it".into()));
+        }
+        let (apps, sync) = if apart { (s.apps(id)?, Vec::new()) } else { (Vec::new(), s.all("sync", id)?) };
         let export = Export {
+            apps,
             log: identity.changes().to_vec(),
-            sync: parse_all(s.all("sync", id)?, |v| SyncItem::from_value(&v)),
+            sync: parse_all(sync, |v| SyncItem::from_value(&v)),
             envelopes: parse_all(s.all("envelopes", id)?, Envelope::from_value),
             certificates: parse_all(s.all("certificates", id)?, Certificate::from_value),
             profiles: parse_all(s.all("profiles", id)?, Profile::from_value),
@@ -547,13 +807,13 @@ impl Node {
                 .filter_map(|(t, c, d)| Some((t, c, KeyPackage::from_value(&Value::from_bytes(&d)?).ok()?)))
                 .collect(),
         };
-        Ok(export.to_value())
+        Ok(export.to_value().into())
     }
 
     /// Stores an export from another node. Permission is judged with the log inside it; sync
     /// data, blobs, tag bindings, registrations, inbox items and key packages are kept as they
     /// were, without the usual version and client checks.
-    fn post_import(&self, s: &Store, id: &Hash, req: &Req) -> R<Value> {
+    fn post_import(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
         let export = parsed(Export::from_value(&req.value()?))?;
         let mut all = changes_or_none(self.identity(s, id))?;
         all.extend(export.log.iter().cloned());
@@ -600,10 +860,10 @@ impl Node {
         for (tag, client, k) in &export.key_packages {
             s.add_key_package(id, tag, client, &k.to_value().to_bytes())?;
         }
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
-    fn put_sync(&self, s: &Store, id: &Hash, app: &str, name: &str, req: &Req) -> R<Value> {
+    fn put_sync(&self, s: &Db, id: &Hash, app: &str, name: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         self.permit(s, Request::PutSync, req, &identity, Scope { app: Some((app, WRITE)), ..Default::default() })?;
         let name = decode_name(name).ok_or_else(|| bad("item name"))?;
@@ -622,21 +882,21 @@ impl Node {
         let data = item.to_value().to_bytes();
         self.check_quota(s, id, stored.map_or(0, |(_, d)| d.len() as u64), data.len() as u64)?;
         s.put_sync(id, app, &name, item.version, &item.secret, &data)?;
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
-    fn post_certificate(&self, s: &Store, id: &Hash, req: &Req) -> R<Value> {
+    fn post_certificate(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         let cert = parsed(Certificate::from_value(req.value()?))?;
-        self.authenticate(s, req, &identity, Some(&cert.client))?;
+        self.authenticate(s, req, &identity, Some(&cert.client), false)?;
         cert.check(&identity)?;
         let data = cert.to_bytes();
         self.check_quota(s, id, 0, data.len() as u64)?;
         s.add_certificate(id, &cert.client_fp(), &data)?;
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
-    fn post_envelopes(&self, s: &Store, id: &Hash, req: &Req) -> R<Value> {
+    fn post_envelopes(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         self.permit(s, Request::PostEnvelopes, req, &identity, Scope::default())?;
         let envs = req.list("envelope list", |e| Envelope::from_value(e.clone()))?;
@@ -645,10 +905,10 @@ impl Node {
         for e in valid {
             s.add_envelope(id, &e.holder, &e.to_value().to_bytes())?;
         }
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
-    fn put_record(&self, s: &Store, id: &Hash, app: &str, name: &str, req: &Req) -> R<Value> {
+    fn put_record(&self, s: &Db, id: &Hash, app: &str, name: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         let scope = Scope { app: Some((app, PUBLISH)), ..Default::default() };
         let p = self.permit(s, Request::PutRecord, req, &identity, scope)?;
@@ -670,13 +930,13 @@ impl Node {
         let data = record.to_value().to_bytes();
         self.check_quota(s, id, 0, data.len() as u64)?;
         s.put_record(id, app, &name, record.version, &data)?;
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
     /// A device that signed itself out attaches its sign-out's proofs after it stopped being
     /// current, so the device that signed the endorsing change may do so. The proof checks itself
     /// against the change's root either way.
-    fn put_endorsed(&self, s: &Store, id: &Hash, app: &str, name: &str, version: u64, req: &Req) -> R<Value> {
+    fn put_endorsed(&self, s: &Db, id: &Hash, app: &str, name: &str, version: u64, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         let proof = parsed(InclusionProof::from_value(&req.value()?))?;
         let change = identity.change(&proof.change).ok_or_else(|| Fail::Bad("unknown endorsing change".into()))?;
@@ -695,12 +955,12 @@ impl Node {
             return Err(Fail::Bad("the proof doesn't rebuild the endorsement".into()));
         }
         s.put_record(id, app, &name, version, &record.with_proof(proof).to_value().to_bytes())?;
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
     // Inboxes.
 
-    fn post_inbox(&self, s: &Store, id: &Hash, inbox: &str, req: &Req) -> R<Value> {
+    fn post_inbox(&self, s: &Db, id: &Hash, inbox: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         let inbox = Inbox::parse(inbox).ok_or_else(|| bad("inbox"))?;
         let item = parsed(InboxItem::from_value(&req.value()?))?;
@@ -731,11 +991,11 @@ impl Node {
             return Err(Fail::TooLarge("inbox is full".into()));
         }
         s.add_inbox(id, &inbox.segment(), &item.to, &item.hash(), &data)?;
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
     /// Checks the holder of an inbox may read or delete in it.
-    fn permit_inbox(&self, s: &Store, request: Request, req: &Req, id: &Hash, inbox: &str, holder: &Hash) -> R<Inbox> {
+    fn permit_inbox(&self, s: &Db, request: Request, req: &Req, id: &Hash, inbox: &str, holder: &Hash) -> R<Inbox> {
         let identity = self.identity(s, id)?;
         let inbox = Inbox::parse(inbox).ok_or_else(|| bad("inbox"))?;
         let tag = match &inbox {
@@ -748,7 +1008,7 @@ impl Node {
 
     // Registrations and key packages.
 
-    fn put_registration(&self, s: &Store, id: &Hash, tag: &Hash, req: &Req) -> R<Value> {
+    fn put_registration(&self, s: &Db, id: &Hash, tag: &Hash, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         let (app, _) = tag_state(s, &identity, tag)?.ok_or_else(|| forbidden("tag isn't bound to an app"))?;
         let scope = Scope { app: Some((&app, RECEIVE)), ..Default::default() };
@@ -760,10 +1020,10 @@ impl Node {
         let data = cert.to_bytes();
         self.check_quota(s, id, 0, data.len() as u64)?;
         s.put_registration(id, tag, &cert.client_fp(), &data)?;
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
-    fn post_key_packages(&self, s: &Store, id: &Hash, tag: &Hash, req: &Req) -> R<Value> {
+    fn post_key_packages(&self, s: &Db, id: &Hash, tag: &Hash, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         let (app, current) = tag_state(s, &identity, tag)?.ok_or_else(|| forbidden("tag isn't bound to an app"))?;
         if !current {
@@ -781,12 +1041,12 @@ impl Node {
         for k in &pkgs {
             s.add_key_package(id, tag, &p.by(), &k.to_value().to_bytes())?;
         }
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 
-    fn get_key_packages(&self, s: &Store, id: &Hash, tag: &Hash) -> R<Value> {
+    fn get_key_packages(&self, s: &Db, id: &Hash, tag: &Hash) -> R<Reply> {
         let identity = self.identity(s, id)?;
-        let Some((app, _)) = tag_state(s, &identity, tag)? else { return Ok(Value::Array(Vec::new())) };
+        let Some((app, _)) = tag_state(s, &identity, tag)? else { return Ok(Value::Array(Vec::new()).into()) };
         let mut out = Vec::new();
         for (client, _) in s.registrations(id, tag)? {
             if registered(s, &identity, tag, &app, &client)?.is_some()
@@ -795,10 +1055,10 @@ impl Node {
                 out.extend(Value::from_bytes(&k));
             }
         }
-        Ok(Value::Array(out))
+        Ok(Value::Array(out).into())
     }
 
-    fn put_profile(&self, s: &Store, id: &Hash, req: &Req) -> R<Value> {
+    fn put_profile(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         self.permit(s, Request::PutProfile, req, &identity, Scope::default())?;
         let p = parsed(Profile::from_value(req.value()?))?;
@@ -813,17 +1073,17 @@ impl Node {
         let old = held.iter().find(|h| h.by == p.by).map_or(0, |h| size(h.to_value()));
         self.check_quota(s, id, old, data.len() as u64)?;
         s.put_profile(id, &p.by, &data)?;
-        Ok(Value::null())
+        Ok(Value::null().into())
     }
 }
 
 /// Tag bindings that count: those made by a device that is still current.
-fn live_bindings(s: &Store, identity: &Identity) -> R<Vec<Binding>> {
+fn live_bindings(s: &Db, identity: &Identity) -> R<Vec<Binding>> {
     Ok(s.tags(&identity.id)?.into_iter().filter(|b| identity.is_current(&b.by)).collect())
 }
 
 /// The app a tag is bound to, and whether it is that app's current tag.
-fn tag_state(s: &Store, identity: &Identity, tag: &Hash) -> R<Option<(String, bool)>> {
+fn tag_state(s: &Db, identity: &Identity, tag: &Hash) -> R<Option<(String, bool)>> {
     let live = live_bindings(s, identity)?;
     let Some(b) = live.iter().find(|b| b.tag == *tag) else { return Ok(None) };
     let current = live.iter().filter(|x| x.app == b.app && x.current).max_by_key(|x| x.seq).map(|x| x.tag);
@@ -832,7 +1092,7 @@ fn tag_state(s: &Store, identity: &Identity, tag: &Hash) -> R<Option<(String, bo
 
 /// The certificate of a client registered under a tag, if it still passes checks for the app the
 /// tag is bound to.
-fn registered(s: &Store, identity: &Identity, tag: &Hash, app: &str, client: &Hash) -> R<Option<Certificate>> {
+fn registered(s: &Db, identity: &Identity, tag: &Hash, app: &str, client: &Hash) -> R<Option<Certificate>> {
     Ok(s.registrations(&identity.id, tag)?
         .into_iter()
         .filter(|(c, _)| c == client)
@@ -841,21 +1101,24 @@ fn registered(s: &Store, identity: &Identity, tag: &Hash, app: &str, client: &Ha
 }
 
 /// The newest profile record from each current device; records from devices no longer current
-/// are dropped.
-fn current_profiles(s: &Store, identity: &Identity) -> R<Vec<Profile>> {
+/// are dropped, which takes a transaction that writes.
+fn current_profiles(s: &Db, identity: &Identity) -> R<Vec<Profile>> {
     let mut out = Vec::new();
     for (device, data) in s.profiles(&identity.id)? {
         match Value::from_bytes(&data).and_then(|v| Profile::from_value(v).ok()) {
             Some(p) if identity.is_current(&device) && p.signature_valid(identity) => out.push(p),
+            _ if s.reads_only()? => return Err(Fail::Writes),
             _ => s.delete_profile(&identity.id, &device)?,
         }
     }
     Ok(out)
 }
 
-fn respond(result: R<Value>) -> Response {
+fn respond(result: R<Reply>) -> Response {
     let (status, body) = match result {
-        Ok(v) => (StatusCode::OK, v.to_bytes()),
+        Ok(Reply::Value(v)) => (StatusCode::OK, v.to_bytes()),
+        Ok(Reply::Cbor(b)) => (StatusCode::OK, b),
+        Ok(Reply::Octets(b)) => return ([("content-type", "application/octet-stream")], b).into_response(),
         Err(f) => {
             let (status, msg) = match f {
                 Fail::Bad(m) => (StatusCode::BAD_REQUEST, m),
@@ -869,6 +1132,7 @@ fn respond(result: R<Value>) -> Response {
                     eprintln!("aza node: {m}");
                     (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
                 }
+                Fail::Undo(_) | Fail::Writes => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),
             };
             (status, error_body(&msg))
         }
@@ -891,16 +1155,40 @@ async fn handle(State(node): State<Arc<Node>>, method: Method, uri: Uri, headers
             .collect(),
         auth: headers.get("aza-auth").and_then(|h| h.to_str().ok()).map(str::to_string),
         body,
+        body_hash: OnceLock::new(),
+        verified: OnceLock::new(),
     };
+    if let (&Method::GET, ["journal", _, _, "watch"]) =
+        (&req.method, req.segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice())
+    {
+        return watch_journal(node, req).await;
+    }
     let result = tokio::task::spawn_blocking(move || node.dispatch(req))
         .await
         .unwrap_or_else(|e| Err(Fail::Internal(e.to_string())));
     respond(result)
 }
 
+/// `GET journal/{identity}/{app}/watch`.
+async fn watch_journal(node: Arc<Node>, req: Req) -> Response {
+    let open = move || {
+        let (id, app) = (hex_seg(&req.segs[1])?, app_seg(&req.segs[2])?);
+        // Listening first, so nothing falls between the position read and the first news.
+        let news = node.watches.open(&id, &app);
+        let head = node.permit_watch(&id, &app, &req)?;
+        let news = news.ok_or_else(|| Fail::TooLarge("too many watches".into()))?;
+        Ok(watch::body(news, head, req.since()?))
+    };
+    match tokio::task::spawn_blocking(open).await {
+        Ok(Ok(body)) => ([("content-type", "text/event-stream"), ("cache-control", "no-store")], body).into_response(),
+        Ok(Err(e)) => respond(Err(e)),
+        Err(e) => respond(Err(Fail::Internal(e.to_string()))),
+    }
+}
+
 /// For health checks: 200 while the database answers, 503 otherwise.
 async fn healthz(State(node): State<Arc<Node>>) -> StatusCode {
-    match tokio::task::spawn_blocking(move || node.store().ping()).await {
+    match tokio::task::spawn_blocking(move || node.store.reader().ping()).await {
         Ok(Ok(())) => StatusCode::OK,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
@@ -917,6 +1205,30 @@ pub fn router(node: Arc<Node>) -> axum::Router {
 
 /// Serves a node on a listener until the process ends.
 pub async fn serve(config: Config, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    serve_until(config, listener, std::future::pending()).await
+}
+
+/// Serves a node until `stop`, then saves what is only in memory.
+pub async fn serve_until(
+    config: Config,
+    listener: tokio::net::TcpListener,
+    stop: impl Future<Output = ()>,
+) -> std::io::Result<()> {
     let node = Node::new(config).map_err(std::io::Error::other)?;
-    axum::serve(listener, router(node)).await
+    let saving = node.clone();
+    tokio::spawn(async move {
+        let mut each = tokio::time::interval(std::time::Duration::from_secs(SAVE_NONCES));
+        loop {
+            each.tick().await;
+            let node = saving.clone();
+            let _ = tokio::task::spawn_blocking(move || node.flush()).await;
+        }
+    });
+    tokio::select! {
+        served = axum::serve(listener, router(node.clone())) => served,
+        () = stop => {
+            node.flush();
+            Ok(())
+        }
+    }
 }

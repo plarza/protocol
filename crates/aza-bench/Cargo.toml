@@ -1,0 +1,16 @@
+[package]
+name = "aza-bench"
+description = "Times this client library and node beside the last released ones, on invented data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aza = { workspace = true, features = ["client"] }
+aza-node.workspace = true
+aza-node-old.workspace = true
+aza-old.workspace = true
+libc = "0.2.189"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }

@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 # The client library: the aza app, app clients, app servers, providers, and the HTTP client for
 # nodes and DNS. A node needs none of it, so it doesn't link an HTTP client or TLS.
-client = ["dep:reqwest", "dep:serde_json", "dep:tokio"]
+client = ["dep:futures-util", "dep:reqwest", "dep:serde_json", "dep:tokio"]
 # Saved clients and aza apps unencrypted, for the operating system's keychain (AzaKit). Without it
 # they only come out encrypted under a StorageKey.
 keychain = ["client"]
@@ -19,6 +19,7 @@ aes-gcm = "0.11.1"
 argon2 = "0.6.0"
 aza-core.workspace = true
 base64.workspace = true
+futures-util = { workspace = true, optional = true }
 getrandom = "0.4.3"
 libcrux-ed25519 = "0.0.11"
 libcrux-hkdf = "0.0.10"
@@ -31,7 +32,7 @@ psl = "2.1.267"
 reqwest = { workspace = true, optional = true }
 serde_json = { version = "1.0.154", optional = true }
 thiserror = "2.0.21"
-tokio = { workspace = true, optional = true, features = ["rt"] }
+tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 url = "2.5.9"
 
 # In a browser, randomness comes from crypto.getRandomValues.

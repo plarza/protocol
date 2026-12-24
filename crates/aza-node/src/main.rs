@@ -2,13 +2,14 @@
 //!
 //! ```text
 //! aza-node --url https://node.example [--listen 0.0.0.0:8080] [--db aza-node.db]
-//!          [--min-work 6] [--quota 1000000] [--max-total <bytes>]
+//!          [--min-work 6] [--quota 1000000] [--file-quota <bytes>] [--max-total <bytes>]
 //! ```
 use aza_node::Config;
+use tokio::signal::unix::{SignalKind, signal};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: aza-node --url <public URL> [--listen <addr>] [--db <file>] [--min-work <bits>] [--quota <bytes>] [--max-total <bytes>]"
+        "usage: aza-node --url <public URL> [--listen <addr>] [--db <file>] [--min-work <bits>] [--quota <bytes>] [--file-quota <bytes>] [--max-total <bytes>]"
     );
     std::process::exit(2)
 }
@@ -21,6 +22,7 @@ async fn main() -> std::io::Result<()> {
     let mut db = Some("aza-node.db".to_string());
     let mut min_work = None;
     let mut quota = None;
+    let mut file_quota = None;
     let mut max_total = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
@@ -30,6 +32,7 @@ async fn main() -> std::io::Result<()> {
             "--db" => db = Some(val()),
             "--min-work" => min_work = Some(val().parse().unwrap_or_else(|_| usage())),
             "--quota" => quota = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--file-quota" => file_quota = Some(val().parse().unwrap_or_else(|_| usage())),
             "--max-total" => max_total = Some(val().parse().unwrap_or_else(|_| usage())),
             _ => usage(),
         }
@@ -43,7 +46,15 @@ async fn main() -> std::io::Result<()> {
     if let Some(q) = quota {
         config.quota = q;
     }
+    if let Some(q) = file_quota {
+        config.file_quota = q;
+    }
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     eprintln!("aza node {} listening on {listen}", config.url);
-    aza_node::serve(config, listener).await
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let stop = async {
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+    };
+    aza_node::serve_until(config, listener, stop).await
 }

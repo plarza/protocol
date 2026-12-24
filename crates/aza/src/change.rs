@@ -231,6 +231,11 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The same in milliseconds.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 impl Change {
     pub fn from_bytes(b: &[u8]) -> Result<Change> {
         Change::from_value(Value::from_bytes(b).ok_or(Error::Malformed("change encoding"))?)

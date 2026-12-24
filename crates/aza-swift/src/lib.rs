@@ -2,7 +2,8 @@
 //! `AzaKit` package under `swift/`.
 //!
 //! - `AzaClient`: one client of one app, such as Coach or Jarvis. Asks the aza app for a
-//!   certificate, signs in, and reads and writes the app's sync data, records and messages.
+//!   certificate, signs in, syncs the app's journal and files, and handles records and messages.
+//!   Rust linked into the same library, such as aza-sync, takes `AzaClient::journal`.
 //! - `AzaDevice`: the aza app's side, which holds a device's keys and approves requests.
 //! - `AzaPairing`: a new machine joining an identity.
 //!
@@ -11,6 +12,7 @@
 use aza::Value;
 use aza::aza_app::{AzaApp, Endorse, Pairing};
 use aza::client::Client;
+use aza::journal::{self, FileRef, Journal};
 use aza::node::hex;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -40,6 +42,8 @@ pub enum AzaError {
     Unreadable,
     #[error("no identity")]
     NoIdentity,
+    #[error("file: {message}")]
+    File { message: String },
 }
 
 impl From<aza::Error> for AzaError {
@@ -57,6 +61,7 @@ impl From<aza::Error> for AzaError {
             E::Node { status, message } => AzaError::Node { status, message },
             E::Network(m) => AzaError::Network { message: m },
             E::BadPassword => AzaError::BadPassword,
+            E::File(m) => AzaError::File { message: m },
         }
     }
 }
@@ -67,12 +72,96 @@ fn unhex(s: &str) -> R<[u8; 32]> {
     aza::node::parse_hex32(s).ok_or(AzaError::Malformed { message: "expected 64 lowercase hex digits".into() })
 }
 
-/// One item of an app's sync data, decrypted.
+/// A batch to store: `n` is one more than the last this client stored, or the same again to send
+/// the same data again; `time` that of the latest stamp in it, in milliseconds since 1970.
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct SyncItem {
-    pub name: String,
-    pub version: u64,
+pub struct AzaAppend {
+    pub n: u64,
+    pub time: u64,
     pub data: Vec<u8>,
+}
+
+/// What became of an `AzaAppend` (`aza::journal::Appended`).
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum AzaAppended {
+    Stored { seq: u64 },
+    Position { last: u64 },
+    Rewound { last: u64 },
+    Clock { now: u64 },
+    Full,
+}
+
+/// One entry of an app's journal, decrypted.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum AzaEntry {
+    Batch { seq: u64, writer: String, n: u64, time: u64, data: Vec<u8> },
+    Item { seq: u64, name: String, version: u64, data: Vec<u8> },
+    Unreadable { seq: u64 },
+}
+
+/// What a journal holds after a cursor (`aza::journal::Page`). Apply `snapshot`, then `entries`,
+/// and keep `cursor` with what they changed.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AzaPage {
+    pub snapshot: Option<Vec<Vec<u8>>>,
+    pub entries: Vec<AzaEntry>,
+    pub cursor: Vec<u8>,
+    pub more: bool,
+    pub append: Option<AzaAppended>,
+    pub last_n: u64,
+    pub rewound: bool,
+    pub base: u64,
+    pub tail_batches: u64,
+    pub tail_bytes: u64,
+}
+
+impl From<journal::Page> for AzaPage {
+    fn from(p: journal::Page) -> AzaPage {
+        let entry = |e| match e {
+            journal::Entry::Batch { seq, writer, n, time, data } => {
+                AzaEntry::Batch { seq, writer: hex(&writer), n, time, data }
+            }
+            journal::Entry::Item { seq, name, version, data } => AzaEntry::Item { seq, name, version, data },
+            journal::Entry::Unreadable { seq } => AzaEntry::Unreadable { seq },
+        };
+        AzaPage {
+            snapshot: p.snapshot.map(|s| s.parts),
+            entries: p.entries.into_iter().map(entry).collect(),
+            cursor: p.cursor.to_bytes(),
+            more: p.more,
+            append: p.append.map(|a| match a {
+                journal::Appended::Stored { seq } => AzaAppended::Stored { seq },
+                journal::Appended::Position { last } => AzaAppended::Position { last },
+                journal::Appended::Rewound { last } => AzaAppended::Rewound { last },
+                journal::Appended::Clock { now } => AzaAppended::Clock { now },
+                journal::Appended::Full => AzaAppended::Full,
+            }),
+            last_n: p.last_n,
+            rewound: p.rewound,
+            base: p.base,
+            tail_batches: p.tail.batches,
+            tail_bytes: p.tail.bytes,
+        }
+    }
+}
+
+fn cursor(saved: Option<Vec<u8>>) -> R<journal::Cursor> {
+    Ok(saved.map_or(Ok(journal::Cursor::START), |b| journal::Cursor::from_bytes(&b))?)
+}
+
+/// An open watch on an app's journal.
+#[derive(uniffi::Object)]
+pub struct AzaWatch {
+    inner: Mutex<journal::Watch>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl AzaWatch {
+    /// The journal's newest position, once there is something new. An error means the watch is
+    /// over: sync, then open another.
+    pub async fn next(&self) -> R<u64> {
+        Ok(self.inner.lock().await.next().await?)
+    }
 }
 
 /// What others see of an identity (section 6). `handle` is set only once its DNS record checks out.
@@ -237,39 +326,60 @@ impl AzaClient {
 
     /// The signed-in identity's profile.
     pub async fn profile(&self) -> R<ProfileInfo> {
-        let mut c = self.inner.lock().await;
-        let log = c.refresh().await?.clone();
+        let log = self.inner.lock().await.refresh().await?;
         let node = aza::node::NodeClient::new(&log.home().ok_or(AzaError::NoIdentity)?)?;
         profile_of(&node, &log).await
     }
 
     /// The profile picture's image, checked against its hash.
     pub async fn picture(&self) -> R<Option<Vec<u8>>> {
-        let mut c = self.inner.lock().await;
-        let log = c.refresh().await?.clone();
+        let log = self.inner.lock().await.refresh().await?;
         let node = aza::node::NodeClient::new(&log.home().ok_or(AzaError::NoIdentity)?)?;
         let records = node.get_profile(&log.id).await?;
         let Some(pic) = aza::profile::choose(&records, &log).and_then(|p| p.picture()) else { return Ok(None) };
         Ok(node.get_blob(&log.id, &pic.hash).await?)
     }
 
-    /// Every item of this app's sync data, newest version of each name.
-    pub async fn read_all(&self) -> R<Vec<SyncItem>> {
-        let items = self.inner.lock().await.read_all().await?;
-        Ok(items.into_iter().map(|i| SyncItem { name: i.name, version: i.version, data: i.data }).collect())
+    /// Stores `append`, if given, and reads what follows `cursor`, in one request. No cursor
+    /// starts from the beginning.
+    pub async fn sync(&self, cursor: Option<Vec<u8>>, append: Option<AzaAppend>) -> R<AzaPage> {
+        let append = append.as_ref().map(|a| journal::Append { n: a.n, time: a.time, data: &a.data });
+        Ok(self.journal().await?.sync(&self::cursor(cursor)?, append).await?.into())
     }
 
-    /// Items stored or changed since the last read.
-    pub async fn read_changes(&self) -> R<Vec<SyncItem>> {
-        let items = self.inner.lock().await.read_changes().await?;
-        Ok(items.into_iter().map(|i| SyncItem { name: i.name, version: i.version, data: i.data }).collect())
+    /// Tells of changes after `cursor` as other clients store them. Sync first.
+    pub async fn watch(&self, cursor: Option<Vec<u8>>) -> R<Arc<AzaWatch>> {
+        let watch = self.journal().await?.watch(&self::cursor(cursor)?).await?;
+        Ok(Arc::new(AzaWatch { inner: Mutex::new(watch) }))
     }
 
-    /// Stores `data` as `version`: one more than the stored version, 1 for a new item. Fails with
-    /// `Conflict` if another client wrote first: read, merge, and write the next version.
-    pub async fn write(&self, name: String, version: u64, data: Vec<u8>) -> R<()> {
-        self.inner.lock().await.write(&name, version, &data).await?;
-        Ok(())
+    /// Stores `parts` in place of everything up to `cursor`, for devices that start later. `base`
+    /// is that of the page `cursor` is from. False if another client's snapshot was first.
+    pub async fn snapshot(&self, cursor: Vec<u8>, base: u64, parts: Vec<Vec<u8>>) -> R<bool> {
+        let cursor = journal::Cursor::from_bytes(&cursor)?;
+        let outcome = self.journal().await?.snapshot(&cursor, base, parts).await?;
+        Ok(outcome == journal::SnapshotOutcome::Stored)
+    }
+
+    /// Stores a file; returns the reference that opens it, to keep in a batch.
+    pub async fn put_file(&self, path: String) -> R<Vec<u8>> {
+        Ok(self.journal().await?.put_file(path.as_ref()).await?.to_bytes())
+    }
+
+    /// Writes a file to `path`, going on from where an earlier try stopped.
+    pub async fn get_file(&self, file: Vec<u8>, path: String) -> R<()> {
+        Ok(self.journal().await?.get_file(&FileRef::from_bytes(&file)?, path.as_ref()).await?)
+    }
+
+    /// Up to `length` bytes of a file from `offset`.
+    pub async fn read_file(&self, file: Vec<u8>, offset: u64, length: u32) -> R<Vec<u8>> {
+        Ok(self.journal().await?.read_file(&FileRef::from_bytes(&file)?, offset, length as usize).await?)
+    }
+
+    /// Deletes files nothing refers to any more.
+    pub async fn drop_files(&self, files: Vec<Vec<u8>>) -> R<()> {
+        let files = files.iter().map(|f| FileRef::from_bytes(f)).collect::<aza::Result<Vec<_>>>()?;
+        Ok(self.journal().await?.drop_files(&files).await?)
     }
 
     /// Publishes a public record (`content` is deterministic CBOR), or a tombstone with `None`.
@@ -289,7 +399,7 @@ impl AzaClient {
     pub async fn records(&self) -> R<Vec<RecordInfo>> {
         let mut c = self.inner.lock().await;
         let all = c.records().await?;
-        let log = c.refresh().await?.clone();
+        let log = c.refresh().await?;
         Ok(aza::record::current_versions(&all, &log)
             .into_iter()
             .map(|r| RecordInfo {
@@ -336,6 +446,14 @@ impl AzaClient {
     pub async fn send_contact_request(&self, recipient: String, recipient_node: String, note: Option<String>) -> R<()> {
         self.inner.lock().await.send_contact_request(&unhex(&recipient)?, &recipient_node, note.as_deref()).await?;
         Ok(())
+    }
+}
+
+impl AzaClient {
+    /// The journal of a signed-in client, for Rust in the same library. Its calls don't wait for
+    /// each other or for this client's.
+    pub async fn journal(&self) -> R<Journal> {
+        Ok(self.inner.lock().await.journal()?)
     }
 }
 

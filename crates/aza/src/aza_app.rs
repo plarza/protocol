@@ -8,6 +8,7 @@ use crate::crypto::{self, EncKey, Hash, SigningKey, fingerprint, sha256};
 use crate::data::{self, Envelope, Kind, SyncItem, app_key, contact_tag, secret_check};
 use crate::error::{Error, Result};
 use crate::identity::{Device, Identity};
+use crate::journal::{Place, Portion, Rewrite, Stored, log_digest};
 use crate::message::{Acceptance, ContactRequest, InboxItem};
 use crate::node::{Inbox, NodeClient, PairingKeys, PairingReply, Signer};
 use crate::profile::{self, Picture, Profile};
@@ -429,9 +430,10 @@ impl AzaApp {
     /// Downloads the newest log from the home node, following any move to another home node.
     pub async fn refresh(&mut self) -> Result<&Identity> {
         for _ in 0..4 {
-            let mut changes = self.node.get_log(&self.identity).await?;
-            changes.extend(self.log.changes().iter().cloned());
-            self.log = Identity::read(self.identity, changes)?;
+            let new = self.node.get_log_if_new(&self.identity, &log_digest(self.log.changes())).await?;
+            if !new.is_empty() {
+                self.log = Identity::read(self.identity, new.into_iter().chain(self.log.changes().iter().cloned()))?;
+            }
             match self.log.home() {
                 Some(home) if home != self.node.url => self.node = NodeClient::new(&home)?,
                 _ => break,
@@ -803,31 +805,51 @@ impl AzaApp {
         }
         self.secrets.insert(name, secret);
         self.reseal().await?;
-        let mut apps: Vec<String> =
-            self.approvals().await?.iter().filter(|c| c.has(READ)).map(|c| c.app.clone()).collect();
-        apps.push(AZA_APP.into());
-        apps.sort();
-        apps.dedup();
-        for app in apps {
+        for app in self.apps_with_data().await? {
             self.reencrypt(&app, &old, &name, &secret).await?;
         }
         Ok(name)
     }
 
-    /// Re-encrypts every item of an app's sync data still under an older secret.
+    /// Seals everything an app stored under an older secret again under this one, item by item and
+    /// batch by batch, a portion of the journal at a time. What doesn't decrypt is left as it is.
     async fn reencrypt(&mut self, app: &str, old: &HashMap<Hash, Hash>, name: &Hash, secret: &Hash) -> Result<()> {
-        let page = self.node.get_sync(&self.identity, app, 0, &self.signer()).await?;
-        for item in SyncItem::latest(page.items) {
-            if item.secret == *name {
-                continue;
+        let (at, new) = (Place { identity: self.identity, app }, app_key(secret, app));
+        let key = |s: &Hash| old.get(s).filter(|_| s != name).map(|o| app_key(o, app));
+        let mut since = 0;
+        loop {
+            let portion = self.node.get_portion(at, since, &self.signer()).await?;
+            let mut rewrite = Rewrite::default();
+            for entry in portion.entries {
+                match entry {
+                    Stored::Item(seq, i) => {
+                        let Some(k) = key(&i.secret) else { continue };
+                        let Ok(plain) = i.open(&k) else { continue };
+                        let next = SyncItem::seal(self.identity, app, &i.name, i.version + 1, *name, &new, &plain);
+                        rewrite.entries.push(Stored::Item(seq, next));
+                    }
+                    Stored::Batch(seq, b) => {
+                        let next = key(&b.secret).and_then(|k| b.reseal(at, &k, *name, &new));
+                        rewrite.entries.extend(next.map(|b| Stored::Batch(seq, b)));
+                    }
+                }
             }
-            let Some(old_secret) = old.get(&item.secret) else { continue };
-            let plain = item.open(&app_key(old_secret, app))?;
-            let next =
-                SyncItem::seal(self.identity, app, &item.name, item.version + 1, *name, &app_key(secret, app), &plain);
-            self.node.put_sync(&next, &self.signer()).await?;
+            rewrite.snapshots = (portion.snapshots.iter())
+                .filter_map(|s| s.reseal(at, &key(&s.secret)?, *name, &new))
+                .collect();
+            if !rewrite.entries.is_empty() || !rewrite.snapshots.is_empty() {
+                self.node.post_rewrite(at, &rewrite, &self.signer()).await?;
+            }
+            if !portion.more {
+                return Ok(());
+            }
+            since = portion.cursor;
         }
-        Ok(())
+    }
+
+    /// Every app with data on the home node.
+    async fn apps_with_data(&self) -> Result<Vec<String>> {
+        Ok(self.node.get_export(&self.identity, &self.signer()).await?.apps)
     }
 
     // The aza app's own sync data: approvals and contact secrets.
@@ -1161,12 +1183,7 @@ impl AzaApp {
         let current = self.log.current_secret();
         let secret = self.data_secret(&current).await?;
         let old: HashMap<Hash, Hash> = self.secrets.clone();
-        let mut apps: Vec<String> =
-            self.approvals().await?.iter().filter(|c| c.has(READ)).map(|c| c.app.clone()).collect();
-        apps.push(AZA_APP.into());
-        apps.sort();
-        apps.dedup();
-        for app in apps {
+        for app in self.apps_with_data().await? {
             self.reencrypt(&app, &old, &current, &secret).await?;
         }
         Ok(())
@@ -1405,12 +1422,18 @@ impl AzaApp {
 
     // Moving.
 
-    /// Moves everything to a new home node, then signs a `set-home` and uploads it to both.
+    /// Moves everything to a new home node, then signs a `set-home` and uploads it to both. Once
+    /// the old node has that, it takes no more batches, and what it took meanwhile is moved too.
     pub async fn move_home(&mut self, new_node: &str) -> Result<Change> {
         let target = NodeClient::new(new_node)?;
         self.refresh().await?;
         let export = self.node.get_export(&self.identity, &self.signer()).await?;
         target.post_import(&self.identity, &export, &self.signer()).await?;
+        // What each app's journal was when it was copied, and where the copy ended.
+        let mut moved: HashMap<String, (Portion, u64)> = HashMap::new();
+        for app in &export.apps {
+            self.move_journal(&target, app, &mut moved).await?;
+        }
         let old = std::mem::replace(&mut self.node, target);
         self.bind_tags().await?;
         let change = Unsigned {
@@ -1422,8 +1445,48 @@ impl AzaApp {
         }
         .sign(&self.device.key);
         old.post_log(&self.identity, std::slice::from_ref(&change)).await?;
+        let target = std::mem::replace(&mut self.node, old);
+        for app in self.apps_with_data().await? {
+            self.move_journal(&target, &app, &mut moved).await?;
+        }
+        self.node = target;
         self.upload(std::slice::from_ref(&change)).await?;
         Ok(change)
+    }
+
+    /// Copies an app's chunks and journal from this app's node to another, unless nothing changed
+    /// since the copy `moved` tells of.
+    async fn move_journal(
+        &self,
+        to: &NodeClient,
+        app: &str,
+        moved: &mut HashMap<String, (Portion, u64)>,
+    ) -> Result<()> {
+        let (at, signer) = (Place { identity: self.identity, app }, self.signer());
+        let first = self.node.get_portion(at, 0, &signer).await?;
+        // Its first portion tells of every batch and snapshot; a later item is after the end.
+        if let Some((_, end)) = moved.get(app).filter(|(f, _)| *f == first)
+            && self.node.get_portion(at, *end, &signer).await?.entries.is_empty()
+        {
+            return Ok(());
+        }
+        let there = to.get_chunks(at, &signer).await?;
+        for chunk in self.node.get_chunks(at, &signer).await? {
+            if !there.contains(&chunk) {
+                let ciphertext = self.node.get_chunk(at, &chunk.name, &signer).await?;
+                to.put_chunk(at, &chunk.name, ciphertext, chunk.file, &signer).await?;
+            }
+        }
+        let mut portion = first.clone();
+        loop {
+            to.post_portion(at, &portion, &signer).await?;
+            if !portion.more {
+                break;
+            }
+            portion = self.node.get_portion(at, portion.cursor, &signer).await?;
+        }
+        moved.insert(app.into(), (first, portion.cursor));
+        Ok(())
     }
 
     // Contact requests.

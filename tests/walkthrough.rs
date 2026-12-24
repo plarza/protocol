@@ -9,8 +9,8 @@ use aza::data::contact_tag;
 use aza::handle;
 use aza::node::NodeClient;
 use aza::provider::Provider;
-use aza::{Error, Value};
-use aza_tests::FakeDns;
+use aza::Value;
+use aza_tests::{FakeDns, read, write};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn walkthrough() {
@@ -92,31 +92,16 @@ async fn walkthrough() {
     let (mut coach, req) = Client::new("coach.aza.network", &[READ, WRITE], "https://coach.aza.network/aza").unwrap();
     let returned = mac.approve_url(&req.approve_url()).await.unwrap();
     coach.receive_certificate_url(&returned).await.unwrap();
-    coach.write("workouts/2026-11-01", 1, b"squats 5x5").await.unwrap();
-    let err = coach.write("workouts/2026-11-01", 1, b"deadlifts").await.unwrap_err();
-    assert!(matches!(err, Error::Node { status: 409, .. }), "two writers can't both succeed: {err:?}");
-    let v = coach.update("workouts/2026-11-01", |old| [old.unwrap(), b", deadlifts 1x5"].concat()).await.unwrap();
-    assert_eq!(v, 2);
-    let items = coach.read_all().await.unwrap();
-    assert_eq!(
-        items,
-        vec![client::Item {
-            name: "workouts/2026-11-01".into(),
-            version: 2,
-            data: b"squats 5x5, deadlifts 1x5".to_vec()
-        }]
-    );
+    write(&coach, "workouts/2026-11-01", b"squats 5x5").await.unwrap();
+    write(&coach, "workouts/2026-11-01", b"squats 5x5, deadlifts 1x5").await.unwrap();
+    assert_eq!(read(&coach).await.unwrap()["workouts/2026-11-01"], b"squats 5x5, deadlifts 1x5");
     // The node only ever sees ciphertext.
-    let raw = nc
-        .get_sync(
-            &id,
-            "coach.aza.network",
-            0,
-            &aza::node::Signer { identity: id, by: mac_id, key: mac.device().key.clone() },
-        )
-        .await
-        .unwrap();
-    assert!(!raw.items[0].ciphertext.windows(6).any(|w| w == b"squats"));
+    let device = aza::node::Signer { identity: id, by: mac_id, key: mac.device().key.clone() };
+    let place = aza::journal::Place { identity: id, app: "coach.aza.network" };
+    let raw = nc.get_portion(place, 0, &device).await.unwrap();
+    assert_eq!(raw.entries.len(), 2);
+    let raw = raw.to_value().to_bytes();
+    assert!(!raw.windows(6).any(|w| w == b"squats") && !raw.windows(8).any(|w| w == b"workouts"));
 
     // 8. Plarza: posts are public records anyone can check came from @sidny.me. One client was
     // approved by the iPhone, one by the Mac.
@@ -206,8 +191,7 @@ async fn walkthrough() {
     assert_ne!(new_secret, secret_name, "removing a device replaces the data secret");
     assert!(phone.data_secret(&new_secret).await.is_err(), "the iPhone can't read the new data secret");
     // Coach's data was re-encrypted and is still readable.
-    let items = coach.read_all().await.unwrap();
-    assert_eq!(items[0].data, b"squats 5x5, deadlifts 1x5");
+    assert_eq!(read(&coach).await.unwrap()["workouts/2026-11-01"], b"squats 5x5, deadlifts 1x5");
     assert_eq!(coach.refresh().await.unwrap().current_secret(), new_secret);
     // Endorsed posts survive, the thief's don't, and the defaced post shows its earlier version.
     let posts = client::read_records(&node, &id, "plarza.com").await.unwrap();

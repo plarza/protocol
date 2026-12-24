@@ -1,0 +1,551 @@
+//! A client's side of its app's journal.
+use super::*;
+use crate::crypto::EncKey;
+use crate::data;
+use crate::identity::Identity;
+use crate::node::{NodeClient, Signer};
+use futures_util::StreamExt;
+use futures_util::stream::{self, TryStreamExt};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// How many chunks move at once.
+pub(super) const AT_ONCE: usize = 4;
+/// A snapshot whose parts come to less than this holds them itself.
+const INLINE: usize = 1 << 16;
+/// How often one call starts over because the account changed under it.
+const TRIES: usize = 8;
+
+/// What a client's calls share: its keys, and the change log and envelopes as last read.
+pub(crate) struct Shared {
+    pub(crate) app: String,
+    pub(crate) signer: Signer,
+    pub(crate) enc: Option<EncKey>,
+    state: Mutex<State>,
+}
+
+struct State {
+    node: NodeClient,
+    log: Option<(Hash, Arc<Identity>)>,
+    envelopes: Option<(Hash, Vec<Envelope>)>,
+    /// App keys opened from those envelopes, checked against that log; dropped with either.
+    keys: HashMap<Hash, Hash>,
+    /// The node's clock less this machine's, in milliseconds, once known.
+    offset: Option<i64>,
+}
+
+impl Shared {
+    pub(crate) fn new(app: &str, signer: Signer, enc: Option<EncKey>, node: NodeClient) -> Shared {
+        let state = State { node, log: None, envelopes: None, keys: HashMap::new(), offset: None };
+        Shared { app: app.into(), signer, enc, state: Mutex::new(state) }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn node(&self) -> NodeClient {
+        self.state().node.clone()
+    }
+
+    pub(crate) fn log(&self) -> Option<Arc<Identity>> {
+        self.state().log.as_ref().map(|(_, l)| l.clone())
+    }
+
+    pub(crate) fn envelopes(&self) -> Option<Vec<Envelope>> {
+        self.state().envelopes.as_ref().map(|(_, e)| e.clone())
+    }
+
+    /// Takes in a change log, and the home node it names.
+    pub(crate) fn set_log(&self, log: Arc<Identity>, node: NodeClient) {
+        let mut s = self.state();
+        let digest = log_digest(log.changes());
+        if s.log.as_ref().is_none_or(|(d, _)| *d != digest) {
+            s.keys.clear();
+            s.log = Some((digest, log));
+        }
+        s.node = node;
+    }
+
+    pub(crate) fn set_envelopes(&self, envelopes: Vec<Envelope>) {
+        let raw: Vec<Vec<u8>> = envelopes.iter().map(|e| e.to_value().to_bytes()).collect();
+        let mut s = self.state();
+        s.keys.clear();
+        s.envelopes = Some((envelopes_digest(&raw), envelopes));
+    }
+
+    /// Takes in what a node said is new. True if the identity's home is now another node, so the
+    /// request has to be made again there.
+    fn absorb(&self, asked: &NodeClient, reply: &mut SyncReply) -> Result<bool> {
+        self.state().offset = Some(reply.time as i64 - local_ms() as i64);
+        if let Some(changes) = reply.log.take() {
+            // With the changes already known, so a node can't take any back.
+            let known = self.log().map(|l| l.changes().to_vec()).unwrap_or_default();
+            let log = Arc::new(Identity::read(self.signer.identity, known.into_iter().chain(changes))?);
+            let home = log.home();
+            let node = match &home {
+                Some(h) if *h != asked.url => NodeClient::new(h)?,
+                _ => asked.clone(),
+            };
+            self.set_log(log, node);
+        }
+        if let Some(envelopes) = reply.envelopes.take() {
+            self.set_envelopes(envelopes);
+        }
+        Ok(self.state().node.url != asked.url)
+    }
+
+    /// The app key of a data secret, opened from this client's envelopes.
+    fn app_key(&self, secret: &Hash) -> Result<Hash> {
+        let mut s = self.state();
+        if let Some(k) = s.keys.get(secret) {
+            return Ok(*k);
+        }
+        let enc = self.enc.as_ref().ok_or(Error::Refused("this client can't read".into()))?;
+        let missing = || Error::NotFound("app key envelope".into());
+        let (_, log) = s.log.as_ref().ok_or_else(missing)?;
+        let (_, envelopes) = s.envelopes.as_ref().ok_or_else(missing)?;
+        let key = data::open_app_key(envelopes, log, &self.signer.by, enc, secret)?;
+        s.keys.insert(*secret, key);
+        Ok(key)
+    }
+
+    /// The current data secret's name and app key.
+    fn current(&self) -> Result<(Hash, Hash)> {
+        let log = self.log().ok_or(Error::NotFound("change log".into()))?;
+        let secret = log.current_secret();
+        Ok((secret, self.app_key(&secret)?))
+    }
+}
+
+fn local_ms() -> u64 {
+    crate::change::now_ms()
+}
+
+/// Runs heavy work off the async threads.
+pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    return tokio::task::spawn_blocking(f).await.expect("the work doesn't panic");
+    #[cfg(target_arch = "wasm32")]
+    f()
+}
+
+/// How far a device has read a journal. Store it with what was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    epoch: Epoch,
+    seq: u64,
+}
+
+impl Cursor {
+    pub const START: Cursor = Cursor { epoch: [0; 16], seq: 0 };
+
+    /// The position in the journal.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [&self.epoch[..], &self.seq.to_be_bytes()].concat()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Cursor> {
+        let b: &[u8; 24] = b.try_into().map_err(|_| Error::Malformed("cursor"))?;
+        let (epoch, seq) = b.split_at(16);
+        Ok(Cursor {
+            epoch: epoch.try_into().expect("16 bytes"),
+            seq: u64::from_be_bytes(seq.try_into().expect("8 bytes")),
+        })
+    }
+}
+
+/// A batch to store.
+#[derive(Clone, Copy, Debug)]
+pub struct Append<'a> {
+    /// This client's count of its batches: one more than the last. The same again to send the
+    /// same data again.
+    pub n: u64,
+    /// The time of the latest stamp in `data`, in milliseconds since 1970.
+    pub time: u64,
+    pub data: &'a [u8],
+}
+
+/// What became of an [`Append`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appended {
+    /// Stored at this position, by this call or an earlier one with the same data.
+    Stored { seq: u64 },
+    /// `n` is taken by other data. The last one stored is `last`.
+    Position { last: u64 },
+    /// The node lost batches from this client: `last` is the last it holds.
+    Rewound { last: u64 },
+    /// `time` is more than 5 minutes ahead of the node, whose clock says `now`.
+    Clock { now: u64 },
+    /// The identity's storage is full.
+    Full,
+}
+
+/// Everything after a cursor, or as much as fits one answer.
+#[derive(Clone, Debug)]
+pub struct Page {
+    /// Stands in for everything up to its position. Apply it first.
+    pub snapshot: Option<Snapshot>,
+    /// In order; never the batch the same call stored.
+    pub entries: Vec<Entry>,
+    pub cursor: Cursor,
+    /// There is more to read now.
+    pub more: bool,
+    pub append: Option<Appended>,
+    /// The `n` of the last batch the node holds from this client.
+    pub last_n: u64,
+    /// The node lost data it once had, so this starts from the beginning: once `more` is false,
+    /// append whatever this device holds that the node doesn't.
+    pub rewound: bool,
+    pub head: u64,
+    /// The position the newest snapshot covers up to, 0 without one: what `snapshot` takes.
+    pub base: u64,
+    /// What was stored since that snapshot.
+    pub tail: Tail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tail {
+    pub batches: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub upto: u64,
+    pub parts: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Entry {
+    Batch {
+        seq: u64,
+        writer: Hash,
+        n: u64,
+        time: u64,
+        data: Vec<u8>,
+    },
+    /// Written as an item, before the app used its journal or by a version that doesn't.
+    Item {
+        seq: u64,
+        name: String,
+        version: u64,
+        data: Vec<u8>,
+    },
+    /// Doesn't decrypt.
+    Unreadable {
+        seq: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotOutcome {
+    Stored,
+    /// Another snapshot was stored first, or the journal isn't what `cursor` read.
+    Stale,
+}
+
+/// One app's journal of the signed-in identity.
+#[derive(Clone)]
+pub struct Journal {
+    pub(super) shared: Arc<Shared>,
+}
+
+impl Journal {
+    pub(crate) fn new(shared: Arc<Shared>) -> Journal {
+        Journal { shared }
+    }
+
+    pub(super) fn place(&self) -> Place<'_> {
+        Place { identity: self.shared.signer.identity, app: &self.shared.app }
+    }
+
+    /// This client in stamps.
+    pub fn writer(&self) -> u64 {
+        let by = &self.shared.signer.by;
+        u64::from_be_bytes(by[..8].try_into().expect("8 of 32 bytes"))
+    }
+
+    /// Milliseconds since 1970 by the node's clock, or this machine's until a node has answered.
+    pub fn now(&self) -> u64 {
+        let offset = self.shared.state().offset.unwrap_or(0);
+        local_ms().saturating_add_signed(offset)
+    }
+
+    async fn ask(&self, node: &NodeClient, request: SyncRequest) -> Result<SyncReply> {
+        node.post_journal(self.place(), &request, &self.shared.signer).await
+    }
+
+    fn request(&self, cursor: &Cursor) -> SyncRequest {
+        let s = self.shared.state();
+        SyncRequest {
+            epoch: cursor.epoch,
+            since: cursor.seq,
+            log: s.log.as_ref().map(|(d, _)| *d),
+            envelopes: s.envelopes.as_ref().map(|(d, _)| *d),
+            ..Default::default()
+        }
+    }
+
+    /// Reads only the change log and envelopes, where they are new.
+    async fn catch_up(&self) -> Result<()> {
+        for _ in 0..TRIES {
+            let node = self.shared.node();
+            let request = SyncRequest { limit: Some(0), ..self.request(&Cursor::START) };
+            let mut reply = self.ask(&node, request).await?;
+            if !self.shared.absorb(&node, &mut reply)? {
+                return Ok(());
+            }
+        }
+        Err(Error::Refused("too many moves between home nodes".into()))
+    }
+
+    /// The current data secret and its app key, asking the node if they aren't known.
+    pub(super) async fn current(&self) -> Result<(Hash, Hash)> {
+        match self.shared.current() {
+            Err(Error::NotFound(_)) => {
+                self.catch_up().await?;
+                self.shared.current()
+            }
+            known => known,
+        }
+    }
+
+    /// Stores `append`, if given, and reads what follows `cursor`, in one request.
+    pub async fn sync(&self, cursor: &Cursor, append: Option<Append<'_>>) -> Result<Page> {
+        if append.is_some_and(|a| a.data.len() > MAX_PART) {
+            return Err(Error::Refused("a batch is at most 4 MiB".into()));
+        }
+        let mut id = None;
+        let mut gone = None;
+        for _ in 0..TRIES {
+            let sealing = match &append {
+                None => None,
+                Some(a) => Some((a, self.current().await?)),
+            };
+            let mut request = self.request(cursor);
+            if let Some((a, (secret, key))) = sealing {
+                let id = *id.get_or_insert_with(|| Batch::id_of(&self.shared.signer.key, a.data));
+                let known = self.shared.state().offset.is_some();
+                let time = if known { a.time.max(self.now()) } else { a.time };
+                let by = self.shared.signer.by;
+                request.append = Some(Batch::seal(self.place(), by, a.n, id, time, secret, &key, a.data));
+            }
+            let node = self.shared.node();
+            let mut reply = self.ask(&node, request).await?;
+            let moved = self.shared.absorb(&node, &mut reply)?;
+            if moved || matches!(reply.append, Some(Outcome::Secret | Outcome::Moved)) {
+                continue;
+            }
+            match self.page(cursor, reply).await {
+                // A newer snapshot replaced the one this answer named: ask again.
+                Err(Error::NotFound(what)) if gone.is_none() => gone = Some(what),
+                page => return page,
+            }
+        }
+        Err(Error::Refused(gone.unwrap_or("the account kept changing".into())))
+    }
+
+    async fn page(&self, cursor: &Cursor, reply: SyncReply) -> Result<Page> {
+        let snapshot = match reply.snapshot {
+            None => None,
+            Some(s) => Some(self.open_snapshot(s).await?),
+        };
+        let rewound = cursor.seq > 0 && (reply.epoch != cursor.epoch || cursor.seq > reply.head);
+        let append = reply.append.map(|o| match o {
+            Outcome::Stored(seq) => Appended::Stored { seq },
+            Outcome::Rewound => Appended::Rewound { last: reply.last },
+            Outcome::Clock => Appended::Clock { now: reply.time },
+            Outcome::Full => Appended::Full,
+            Outcome::Position | Outcome::Secret | Outcome::Moved => Appended::Position { last: reply.last },
+        });
+        // Every key first: without one, the page fails whole and the cursor stays.
+        let mut keys = HashMap::new();
+        for e in &reply.entries {
+            let secret = match e {
+                Stored::Batch(_, b) => b.secret,
+                Stored::Item(_, i) => i.secret,
+            };
+            if let std::collections::hash_map::Entry::Vacant(v) = keys.entry(secret) {
+                v.insert(self.shared.app_key(&secret)?);
+            }
+        }
+        let (stored, shared) = (reply.entries, self.shared.clone());
+        let entries = blocking(move || {
+            let at = Place { identity: shared.signer.identity, app: &shared.app };
+            stored.into_iter().map(|e| open_entry(at, &keys, e)).collect()
+        })
+        .await;
+        Ok(Page {
+            snapshot,
+            entries,
+            cursor: Cursor { epoch: reply.epoch, seq: reply.cursor },
+            more: reply.more,
+            append,
+            last_n: reply.last,
+            rewound,
+            head: reply.head,
+            base: reply.base,
+            tail: Tail { batches: reply.tail_batches, bytes: reply.tail_bytes },
+        })
+    }
+
+    // Snapshots.
+
+    async fn open_snapshot(&self, s: Sealed) -> Result<Snapshot> {
+        let key = self.shared.app_key(&s.secret)?;
+        let contents = s.open(self.place(), &key).ok_or(Error::Refused("snapshot doesn't decrypt".into()))?;
+        let bad = || Error::Malformed("snapshot");
+        let v = Value::from_bytes(&contents).ok_or_else(bad)?;
+        let parts = v.as_array().ok_or_else(bad)?;
+        let parts = if s.chunks.is_empty() {
+            parts.iter().map(|p| p.as_bytes().map(<[u8]>::to_vec).ok_or_else(bad)).collect::<Result<_>>()?
+        } else {
+            let keys: Vec<Hash> = parts.iter().map(|k| k.as_hash().ok_or_else(bad)).collect::<Result<_>>()?;
+            if keys.len() != s.chunks.len() {
+                return Err(bad());
+            }
+            let chunks = s.chunks.iter().zip(keys).map(|(name, key)| ChunkRef { name: *name, key });
+            stream::iter(chunks.map(|c| self.get_chunk(c))).buffered(AT_ONCE).try_collect().await?
+        };
+        Ok(Snapshot { upto: s.upto, parts })
+    }
+
+    /// Stores `parts` in place of everything up to `cursor`, for devices that start later.
+    /// `base` is the `base` of the page that ended at `cursor`. Parts the node already holds
+    /// aren't sent again.
+    pub async fn snapshot(&self, cursor: &Cursor, base: u64, parts: Vec<Vec<u8>>) -> Result<SnapshotOutcome> {
+        if parts.len() > MAX_PARTS || parts.iter().any(|p| p.len() > MAX_PART) {
+            return Err(Error::Refused("a snapshot is at most 4,096 parts of 4 MiB".into()));
+        }
+        let parts = Arc::new(parts);
+        for _ in 0..TRIES {
+            let (secret, key) = self.current().await?;
+            let small = parts.iter().map(Vec::len).sum::<usize>() < INLINE;
+            let (shared, data, seq) = (self.shared.clone(), parts.clone(), cursor.seq);
+            let sealed = blocking(move || {
+                let at = Place { identity: shared.signer.identity, app: &shared.app };
+                let (chunks, contents) = if small {
+                    (Vec::new(), data.iter().map(|p| p.clone().into()).collect())
+                } else {
+                    let refs = data.iter().map(|p| seal_chunk(&key, p).0);
+                    refs.map(|c| (c.name, Value::from(c.key))).unzip::<Hash, Value, Vec<_>, Vec<_>>()
+                };
+                let contents = Value::Array(contents).to_bytes();
+                Sealed::seal(at, shared.signer.by, seq, chunks, secret, &key, &contents)
+            })
+            .await;
+            let request = SnapshotRequest { epoch: cursor.epoch, base, snapshot: sealed };
+            let node = self.shared.node();
+            let mut stored = node.post_snapshot(self.place(), &request, &self.shared.signer).await?;
+            if let Ok(missing) = &stored
+                && !missing.is_empty()
+            {
+                let names = &request.snapshot.chunks;
+                let needed = (0..parts.len()).filter(|&i| missing.contains(&names[i]));
+                stream::iter(needed.map(|i| self.put_part(&node, parts.clone(), i, key)))
+                    .buffer_unordered(AT_ONCE)
+                    .try_collect::<()>()
+                    .await?;
+                stored = node.post_snapshot(self.place(), &request, &self.shared.signer).await?;
+            }
+            match stored {
+                Ok(missing) if missing.is_empty() => return Ok(SnapshotOutcome::Stored),
+                // Dropped between the two requests.
+                Ok(_) => continue,
+                Err(Outcome::Secret | Outcome::Moved) => self.catch_up().await?,
+                Err(Outcome::Full) => {
+                    return Err(Error::Node { status: 413, message: "storage limit reached".into() });
+                }
+                Err(_) => return Ok(SnapshotOutcome::Stale),
+            }
+        }
+        Err(Error::Refused("the account kept changing".into()))
+    }
+
+    async fn put_part(&self, node: &NodeClient, parts: Arc<Vec<Vec<u8>>>, i: usize, key: Hash) -> Result<()> {
+        let (chunk, ciphertext) = blocking(move || seal_chunk(&key, &parts[i])).await;
+        node.put_chunk(self.place(), &chunk.name, ciphertext, false, &self.shared.signer).await
+    }
+
+    pub(super) async fn get_chunk(&self, chunk: ChunkRef) -> Result<Vec<u8>> {
+        let ciphertext = self.shared.node().get_chunk(self.place(), &chunk.name, &self.shared.signer).await?;
+        blocking(move || open_chunk(&chunk, &ciphertext)).await
+    }
+
+    // Watching.
+
+    /// Tells of changes after `cursor` as they are stored. Needs a `sync` first, which finds the
+    /// identity's home node.
+    pub async fn watch(&self, cursor: &Cursor) -> Result<Watch> {
+        let response = self.shared.node().watch_journal(self.place(), cursor.seq, &self.shared.signer).await?;
+        Ok(Watch { response, line: Vec::new(), waiting: Default::default() })
+    }
+}
+
+fn open_entry(at: Place, keys: &HashMap<Hash, Hash>, e: Stored) -> Entry {
+    match e {
+        Stored::Batch(seq, b) => match keys.get(&b.secret).and_then(|k| b.open(at, k)) {
+            Some(data) => Entry::Batch { seq, writer: b.writer, n: b.n, time: b.time, data },
+            None => Entry::Unreadable { seq },
+        },
+        Stored::Item(seq, i) => {
+            let ours = i.identity == at.identity && i.app == at.app;
+            match keys.get(&i.secret).filter(|_| ours).and_then(|k| i.open(k).ok()) {
+                Some(data) => Entry::Item { seq, name: i.name, version: i.version, data },
+                None => Entry::Unreadable { seq },
+            }
+        }
+    }
+}
+
+/// An open watch on a journal.
+pub struct Watch {
+    response: reqwest::Response,
+    line: Vec<u8>,
+    waiting: std::collections::VecDeque<u8>,
+}
+
+impl Watch {
+    /// The journal's newest position, once it is past the last one told. An error means the watch
+    /// is over: sync, then open another.
+    pub async fn next(&mut self) -> Result<u64> {
+        loop {
+            while let Some(b) = self.waiting.pop_front() {
+                if b != b'\n' {
+                    self.line.push(b);
+                    continue;
+                }
+                let line = std::mem::take(&mut self.line);
+                if let Some(n) = line.strip_prefix(b"data: ") {
+                    let n = std::str::from_utf8(n).ok().and_then(|n| n.parse().ok());
+                    return n.ok_or(Error::Malformed("watch"));
+                }
+            }
+            if self.line.len() > 1 << 10 {
+                return Err(Error::Malformed("watch"));
+            }
+            match self.chunk().await? {
+                Some(bytes) => self.waiting.extend(bytes),
+                None => return Err(Error::Network("the watch ended".into())),
+            }
+        }
+    }
+
+    /// A node says something every `WATCH_BEAT` seconds: past three of those, the connection is
+    /// gone.
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        let bytes = self.response.chunk();
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(3 * WATCH_BEAT), bytes)
+            .await
+            .map_err(|_| Error::Network("the watch went quiet".into()))?;
+        #[cfg(target_arch = "wasm32")]
+        let bytes = bytes.await;
+        Ok(bytes?.map(|b| b.to_vec()))
+    }
+}

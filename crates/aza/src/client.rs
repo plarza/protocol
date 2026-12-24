@@ -1,24 +1,33 @@
 //! A client: one program acting for an identity inside an app (section 7). It holds its own
 //! client key, never a device key, and gets permission through a certificate.
 use crate::Value;
-use crate::certificate::{self, Certificate, PUBLISH, READ, RECEIVE, Request, WRITE, sign_in_message};
+use crate::certificate::{self, Certificate, PUBLISH, READ, RECEIVE, Request, sign_in_message};
 use crate::change::now;
 use crate::crypto::{EncKey, Hash, SigningKey};
-use crate::data::{self, SyncItem};
+use crate::data;
 use crate::error::{Error, Result};
 use crate::identity::Identity;
+use crate::journal::{Journal, client::Shared, log_digest};
 use crate::message::{Acceptance, ContactRequest, Credential, InboxItem, KeyPackage};
 use crate::node::{Inbox, NodeClient, Signer};
 use crate::record::{self, Record};
 use crate::saved::{self, StorageKey};
+use std::sync::Arc;
 
 /// Fetches an identity's log starting from a node, then from the home node its latest `set-home`
 /// names, if different.
 pub async fn fetch_identity(node: &str, identity: &Hash) -> Result<(Identity, NodeClient)> {
-    let mut client = NodeClient::new(node)?;
-    let mut changes = Vec::new();
+    fetch_from(NodeClient::new(node)?, identity, Vec::new()).await
+}
+
+/// The same, given the changes already known, which aren't fetched again if they are all.
+async fn fetch_from(
+    mut client: NodeClient,
+    identity: &Hash,
+    mut changes: Vec<crate::change::Change>,
+) -> Result<(Identity, NodeClient)> {
     for _ in 0..4 {
-        changes.extend(client.get_log(identity).await?);
+        changes.extend(client.get_log_if_new(identity, &log_digest(&changes)).await?);
         let log = Identity::read(*identity, changes.clone())?;
         match log.home() {
             Some(home) if home != client.url => client = NodeClient::new(&home)?,
@@ -26,14 +35,6 @@ pub async fn fetch_identity(node: &str, identity: &Hash) -> Result<(Identity, No
         }
     }
     Err(Error::Refused("too many moves between home nodes".into()))
-}
-
-/// A sync item, decrypted.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Item {
-    pub name: String,
-    pub version: u64,
-    pub data: Vec<u8>,
 }
 
 /// A message in a client's inbox, decrypted.
@@ -58,9 +59,9 @@ pub struct Client {
     key: SigningKey,
     enc: Option<EncKey>,
     certificate: Option<Certificate>,
-    node: Option<NodeClient>,
-    log: Option<Identity>,
-    sync_counter: u64,
+    /// The home node, change log and envelopes, once there is a certificate and a node took it:
+    /// shared with every [`Journal`].
+    shared: Option<Arc<Shared>>,
     sent: Vec<SentRequest>,
 }
 
@@ -90,9 +91,7 @@ impl Client {
             key,
             enc,
             certificate: None,
-            node: None,
-            log: None,
-            sync_counter: 0,
+            shared: None,
             sent: Vec::new(),
         };
         Ok((client, request))
@@ -130,7 +129,6 @@ impl Client {
         let mut m: Vec<(&str, Value)> = vec![
             ("app", self.app.as_str().into()),
             ("key", self.key.secret().to_vec().into()),
-            ("counter", self.sync_counter.into()),
             (
                 "sent",
                 Value::Array(
@@ -153,11 +151,14 @@ impl Client {
         if let Some(cert) = &self.certificate {
             m.push(("certificate", cert.to_value().clone()));
         }
-        if let Some(node) = &self.node {
-            m.push(("node", node.url.as_str().into()));
-        }
-        if let Some(log) = &self.log {
-            m.push(("log", Value::Array(log.changes().iter().map(|c| c.to_value().clone()).collect())));
+        if let Some(shared) = &self.shared {
+            m.push(("node", shared.node().url.into()));
+            if let Some(log) = shared.log() {
+                m.push(("log", Value::Array(log.changes().iter().map(|c| c.to_value().clone()).collect())));
+            }
+            if let Some(envelopes) = shared.envelopes() {
+                m.push(("envelopes", Value::Array(envelopes.iter().map(|e| e.to_value().clone()).collect())));
+            }
         }
         Value::map(m).to_bytes()
     }
@@ -169,32 +170,38 @@ impl Client {
             None => None,
             Some(c) => Some(Certificate::from_value(c.clone())?),
         };
-        let log = match (v.get("log"), &certificate) {
-            (Some(l), Some(cert)) => {
-                let changes = l
-                    .as_array()
-                    .ok_or_else(bad)?
-                    .iter()
-                    .map(|c| crate::change::Change::from_value(c.clone()))
-                    .collect::<Result<Vec<_>>>()?;
-                Some(Identity::read(cert.identity, changes)?)
+        let app = v.get("app").and_then(Value::as_text).ok_or_else(bad)?.to_string();
+        let key = SigningKey::from_bytes(v.get("key").and_then(Value::as_bytes).ok_or_else(bad)?).ok_or_else(bad)?;
+        let enc = match v.get("enc") {
+            None => None,
+            Some(e) => Some(EncKey::from_bytes(e.as_bytes().ok_or_else(bad)?).ok_or_else(bad)?),
+        };
+        let shared = match (&certificate, v.get("node")) {
+            (Some(cert), Some(node)) => {
+                let node = NodeClient::new(node.as_text().ok_or_else(bad)?)?;
+                let signer = Signer { identity: cert.identity, by: key.fingerprint(), key: key.clone() };
+                let shared = Shared::new(&app, signer, enc.clone(), node.clone());
+                if let Some(log) = v.get("log") {
+                    let changes = log.as_array().ok_or_else(bad)?.iter();
+                    let changes = changes.map(|c| crate::change::Change::from_value(c.clone()));
+                    let log = Identity::read(cert.identity, changes.collect::<Result<Vec<_>>>()?)?;
+                    shared.set_log(Arc::new(log), node);
+                }
+                if let Some(envelopes) = v.get("envelopes") {
+                    let envelopes = envelopes.as_array().ok_or_else(bad)?.iter();
+                    let envelopes = envelopes.map(|e| data::Envelope::from_value(e.clone()));
+                    shared.set_envelopes(envelopes.collect::<Result<_>>()?);
+                }
+                Some(Arc::new(shared))
             }
             _ => None,
         };
         Ok(Client {
-            app: v.get("app").and_then(Value::as_text).ok_or_else(bad)?.to_string(),
-            key: SigningKey::from_bytes(v.get("key").and_then(Value::as_bytes).ok_or_else(bad)?).ok_or_else(bad)?,
-            enc: match v.get("enc") {
-                None => None,
-                Some(e) => Some(EncKey::from_bytes(e.as_bytes().ok_or_else(bad)?).ok_or_else(bad)?),
-            },
+            app,
+            key,
+            enc,
             certificate,
-            node: match v.get("node") {
-                None => None,
-                Some(n) => Some(NodeClient::new(n.as_text().ok_or_else(bad)?)?),
-            },
-            log,
-            sync_counter: v.get("counter").and_then(Value::as_u64).ok_or_else(bad)?,
+            shared,
             sent: v
                 .get("sent")
                 .and_then(Value::as_array)
@@ -213,8 +220,8 @@ impl Client {
     }
 
     /// The change log as this client last read it, if it has one.
-    pub fn log(&self) -> Option<&Identity> {
-        self.log.as_ref()
+    pub fn log(&self) -> Option<Arc<Identity>> {
+        self.shared.as_ref()?.log()
     }
 
     pub fn certificate(&self) -> Option<&Certificate> {
@@ -229,8 +236,21 @@ impl Client {
         self.certificate.as_ref().ok_or(Error::Refused("this client has no certificate yet".into()))
     }
 
-    fn node(&self) -> Result<&NodeClient> {
-        self.node.as_ref().ok_or(Error::Refused("this client has no certificate yet".into()))
+    fn shared(&self) -> Result<&Arc<Shared>> {
+        self.shared.as_ref().ok_or(Error::Refused("this client has no certificate yet".into()))
+    }
+
+    fn node(&self) -> Result<NodeClient> {
+        Ok(self.shared()?.node())
+    }
+
+    /// This app's journal: its data, synced. Every journal of a client shares what the client
+    /// knows of the account.
+    pub fn journal(&self) -> Result<Journal> {
+        if !self.cert()?.has(READ) {
+            return Err(Error::Refused("this client can't read".into()));
+        }
+        Ok(Journal::new(self.shared()?.clone()))
     }
 
     /// Signs this client's own requests to the identity's home node.
@@ -252,9 +272,10 @@ impl Client {
         cert.check(&log)?;
         let signer = Signer { identity: cert.identity, by: self.fingerprint(), key: self.key.clone() };
         node.post_certificate(&cert, &signer).await?;
+        let shared = Shared::new(&self.app, signer, self.enc.clone(), node.clone());
+        shared.set_log(Arc::new(log), node);
         self.certificate = Some(cert);
-        self.node = Some(node);
-        self.log = Some(log);
+        self.shared = Some(Arc::new(shared));
         Ok(())
     }
 
@@ -270,87 +291,19 @@ impl Client {
     }
 
     /// Reads the identity's newest log from its home node.
-    pub async fn refresh(&mut self) -> Result<&Identity> {
-        let cert = self.cert()?.clone();
-        let (log, node) = fetch_identity(&self.node()?.url, &cert.identity).await?;
-        self.node = Some(node);
-        self.log = Some(log);
-        Ok(self.log.as_ref().unwrap())
+    pub async fn refresh(&self) -> Result<Arc<Identity>> {
+        let shared = self.shared()?;
+        let known = shared.log().map(|l| l.changes().to_vec()).unwrap_or_default();
+        let (log, node) = fetch_from(shared.node(), &shared.signer.identity, known).await?;
+        let log = Arc::new(log);
+        shared.set_log(log.clone(), node);
+        Ok(log)
     }
 
     /// Signs a sign-in challenge from the app (check 5 of section 7).
     pub fn sign_in(&self, challenge: &[u8; 32]) -> Result<(Certificate, Vec<u8>)> {
         let cert = self.cert()?;
         Ok((cert.clone(), self.key.sign(&sign_in_message(&self.app, &cert.identity, challenge))))
-    }
-
-    // Sync data.
-
-    async fn app_key_for(&mut self, secret: &Hash) -> Result<Hash> {
-        let enc = self.enc.clone().ok_or(Error::Refused("this client can't read".into()))?;
-        let id = self.identity()?;
-        let fp = self.fingerprint();
-        if self.log.is_none() {
-            self.refresh().await?;
-        }
-        let envs = self.node()?.get_envelopes(&id, &fp, &self.signer()?).await?;
-        let log = self.log.as_ref().ok_or(Error::Refused("no log".into()))?;
-        data::open_app_key(&envs, log, &fp, &enc, secret)
-    }
-
-    /// Every item of this app's sync data, decrypted, newest version of each name.
-    pub async fn read_all(&mut self) -> Result<Vec<Item>> {
-        self.refresh().await?;
-        let id = self.identity()?;
-        let page = self.node()?.get_sync(&id, &self.app, 0, &self.signer()?).await?;
-        self.sync_counter = page.counter;
-        let mut out = Vec::new();
-        for item in SyncItem::latest(page.items) {
-            let key = self.app_key_for(&item.secret).await?;
-            out.push(Item { name: item.name.clone(), version: item.version, data: item.open(&key)? });
-        }
-        Ok(out)
-    }
-
-    /// Items stored or changed since the last read.
-    pub async fn read_changes(&mut self) -> Result<Vec<Item>> {
-        let id = self.identity()?;
-        let page = self.node()?.get_sync(&id, &self.app, self.sync_counter, &self.signer()?).await?;
-        self.sync_counter = page.counter;
-        let mut out = Vec::new();
-        for item in page.items {
-            let key = self.app_key_for(&item.secret).await?;
-            out.push(Item { name: item.name.clone(), version: item.version, data: item.open(&key)? });
-        }
-        Ok(out)
-    }
-
-    /// Stores one item as `version`, which must be exactly one more than the stored version.
-    pub async fn write(&mut self, name: &str, version: u64, data: &[u8]) -> Result<()> {
-        if !self.cert()?.has(WRITE) {
-            return Err(Error::Refused("this client can't write".into()));
-        }
-        self.refresh().await?;
-        let secret = self.log.as_ref().unwrap().current_secret();
-        let key = self.app_key_for(&secret).await?;
-        let item = SyncItem::seal(self.identity()?, &self.app, name, version, secret, &key, data);
-        self.node()?.put_sync(&item, &self.signer()?).await
-    }
-
-    /// Writes an item, merging with whatever another client stored first: `merge` gets the
-    /// stored data (if any) and returns what to store.
-    pub async fn update(&mut self, name: &str, merge: impl Fn(Option<&[u8]>) -> Vec<u8>) -> Result<u64> {
-        for _ in 0..8 {
-            let current = self.read_all().await?.into_iter().find(|i| i.name == name);
-            let version = current.as_ref().map_or(1, |i| i.version + 1);
-            let data = merge(current.as_ref().map(|i| i.data.as_slice()));
-            match self.write(name, version, &data).await {
-                Ok(()) => return Ok(version),
-                Err(Error::Node { status: 409, .. }) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(Error::Conflict("too many concurrent writes".into()))
     }
 
     // Public records.
@@ -378,11 +331,11 @@ impl Client {
     /// The contact tags this client holds for its app, newest generation first.
     pub async fn contact_tags(&mut self) -> Result<Vec<(Hash, u64)>> {
         let enc = self.enc.clone().ok_or(Error::Refused("this client can't receive".into()))?;
-        self.refresh().await?;
+        let log = self.refresh().await?;
         let id = self.identity()?;
         let fp = self.fingerprint();
         let envs = self.node()?.get_envelopes(&id, &fp, &self.signer()?).await?;
-        Ok(data::open_contact_tags(&envs, self.log.as_ref().unwrap(), &fp, &enc))
+        Ok(data::open_contact_tags(&envs, &log, &fp, &enc))
     }
 
     /// Registers under every tag this client holds.
@@ -445,7 +398,7 @@ impl Client {
         }
         let (tag, _) = *self.contact_tags().await?.first().ok_or(Error::NotFound("contact tag".into()))?;
         self.register().await?;
-        let home = self.log.as_ref().unwrap().home().ok_or(Error::NotFound("home node".into()))?;
+        let home = self.refresh().await?.home().ok_or(Error::NotFound("home node".into()))?;
         let (log, node) = fetch_identity(recipient_node, recipient).await?;
         let device = log
             .current_ordinary_devices()
