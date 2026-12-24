@@ -202,6 +202,8 @@ impl Clock {
             r matches Some(s) ==> {
                 &&& s.writer == old(self).writer
                 &&& s.time >= now && s.time >= 1
+                // Never further ahead than now or what it was shown, until the count runs out.
+                &&& old(self).count < u32::MAX ==> s.time <= now || s.time <= old(self).time || s.time == 1
                 &&& final(self).reached(s)
                 &&& forall|t: Stamp| #[trigger] old(self).reached(t) ==> stamp_lt(t, s)
             },

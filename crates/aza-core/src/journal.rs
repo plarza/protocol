@@ -62,6 +62,136 @@ pub proof fn lemma_sent_twice_stored_once(stored: Seq<nat>, n: u64, id: nat)
 {
 }
 
+// Eras.
+
+/// A stretch of an identity's positions given out by one run of a node, from `first` to the one
+/// before the next era's. Each run starts its own the first time it gives out a position, under a
+/// random `id`. A cursor names the era its position is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Era {
+    pub id: u128,
+    pub first: u64,
+}
+
+pub open spec fn eras_ok(es: Seq<Era>, head: u64) -> bool {
+    &&& forall|i: int, j: int| 0 <= i < j < es.len() ==> (#[trigger] es[i]).first < (#[trigger] es[j]).first
+    &&& forall|i: int| 0 <= i < es.len() ==> (#[trigger] es[i]).first <= head
+}
+
+/// The last position of era `i`.
+pub open spec fn end(es: Seq<Era>, head: u64, i: int) -> int {
+    if i + 1 < es.len() { es[i + 1].first - 1 } else { head as int }
+}
+
+pub open spec fn within(es: Seq<Era>, head: u64, id: u128, seq: u64, i: int) -> bool {
+    0 <= i < es.len() && es[i].id == id && es[i].first <= seq && seq <= end(es, head, i)
+}
+
+/// The node gave out position `seq` in era `id`, and still knows it did.
+pub open spec fn spec_knows(es: Seq<Era>, head: u64, id: u128, seq: u64) -> bool {
+    exists|i: int| #[trigger] within(es, head, id, seq, i)
+}
+
+pub fn knows(es: &Vec<Era>, head: u64, id: u128, seq: u64) -> (r: bool)
+    requires
+        eras_ok(es@, head),
+    ensures
+        r == spec_knows(es@, head, id, seq),
+{
+    let mut i: usize = 0;
+    while i < es.len()
+        invariant
+            i <= es.len(),
+            eras_ok(es@, head),
+            forall|k: int| 0 <= k < i ==> !#[trigger] within(es@, head, id, seq, k),
+        decreases es.len() - i,
+    {
+        let before_next = if i + 1 < es.len() { seq < es[i + 1].first } else { seq <= head };
+        if es[i].id == id && es[i].first <= seq && before_next {
+            assert(within(es@, head, id, seq, i as int));
+            return true;
+        }
+        assert(!within(es@, head, id, seq, i as int));
+        i = i + 1;
+    }
+    false
+}
+
+/// The era position `seq` is from.
+pub fn era_of(es: &Vec<Era>, head: u64, seq: u64) -> (id: u128)
+    requires
+        eras_ok(es@, head),
+        es.len() > 0,
+        es[0].first == 0,
+        seq <= head,
+    ensures
+        spec_knows(es@, head, id, seq),
+{
+    let mut i: usize = es.len() - 1;
+    while es[i].first > seq
+        invariant
+            i < es.len(),
+            es[0].first == 0,
+            eras_ok(es@, head),
+            seq <= head,
+            i + 1 < es.len() ==> seq < es[i + 1].first,
+        decreases i,
+    {
+        i = i - 1;
+    }
+    assert(within(es@, head, es[i as int].id, seq, i as int));
+    es[i].id
+}
+
+/// A node is put back from an older copy (its first `n` eras, up to position `at`) and goes on
+/// from there: it has started new eras, `later`, the first right after the copy's last position.
+/// Then a cursor from before the copy still holds, and one the copy doesn't reach is known to be
+/// no good, however far the node has gone on since. Nobody has to tell the node or its readers.
+pub proof fn lemma_restored(es: Seq<Era>, head: u64, n: int, at: u64, later: Seq<Era>, now: u64, id: u128, seq: u64)
+    requires
+        eras_ok(es, head),
+        0 < n <= es.len(),
+        eras_ok(es.take(n), at),
+        at <= head,
+        // What the copy lacks came after it.
+        forall|i: int| n <= i < es.len() ==> (#[trigger] es[i]).first > at,
+        eras_ok(es.take(n) + later, now),
+        later.len() == 0 ==> now == at,
+        later.len() > 0 ==> later[0].first == at + 1,
+        // Eras' names are random, so no two are the same.
+        forall|i: int, j: int| 0 <= i < es.len() && 0 <= j < later.len() ==> (#[trigger] es[i]).id != (#[trigger] later[j]).id,
+        spec_knows(es, head, id, seq),
+    ensures
+        spec_knows(es.take(n) + later, now, id, seq) <==> seq <= at,
+{
+    let all = es.take(n) + later;
+    let k = choose|k: int| #[trigger] within(es, head, id, seq, k);
+    if seq <= at {
+        assert(k < n);
+        assert(all[k] == es[k]);
+        if k + 1 < n {
+            assert(all[k + 1] == es[k + 1]);
+        } else if later.len() > 0 {
+            assert(all[k + 1] == later[0]);
+        }
+        assert(within(all, now, id, seq, k));
+    } else if spec_knows(all, now, id, seq) {
+        let i = choose|i: int| #[trigger] within(all, now, id, seq, i);
+        if i >= n {
+            assert(all[i] == later[i - n]);
+            assert(es[k].id != later[i - n].id);
+        } else {
+            assert(all[i] == es[i]);
+            if i + 1 < n {
+                assert(all[i + 1] == es.take(n)[i + 1]);
+            } else if later.len() > 0 {
+                assert(all[i + 1] == later[0]);
+            }
+            assert(false);
+        }
+    }
+}
+
 // Reading.
 
 /// What a node still holds of a journal.
@@ -71,7 +201,8 @@ pub struct Kept {
     pub head: u64,
     /// The position the newest snapshot covers up to; 0 if there is none.
     pub newest: u64,
-    /// Batches up to here may have been dropped.
+    /// Batches up to here may have been dropped. The snapshot before the newest, if it is kept,
+    /// covers up to exactly here.
     pub dropped: u64,
 }
 
@@ -86,39 +217,41 @@ impl Kept {
     }
 }
 
-/// How a node answers a reader: with the newest snapshot or without, then every entry after
-/// `from`.
+/// How a node answers a reader: with the snapshot that covers up to `snapshot`, or none if that is
+/// 0, then every entry after `from`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
-    pub snapshot: bool,
+    pub snapshot: u64,
     pub from: u64,
 }
 
-/// Where a reader really stands: at the start if its cursor is from another epoch, or from
-/// beyond what the node holds, which means the node lost what the reader saw.
-pub open spec fn standing(k: Kept, since: u64, same_epoch: bool) -> u64 {
-    if same_epoch && since <= k.head { since } else { 0 }
+/// Where a reader really stands: at its cursor if the node knows it (`knows`), else at the start.
+pub open spec fn standing(k: Kept, since: u64, known: bool) -> u64 {
+    if known && since <= k.head { since } else { 0 }
 }
 
-pub fn plan(k: &Kept, since: u64, same_epoch: bool) -> (p: Plan)
+/// `older` asks for the snapshot before the newest, by a reader that can't open that one.
+pub fn plan(k: &Kept, since: u64, known: bool, older: bool) -> (p: Plan)
     requires
         k.ok(),
     ensures
-        // Nothing is missed: whatever the reader hasn't seen is in the snapshot or still held
-        // and sent after it.
-        forall|seq: u64| standing(*k, since, same_epoch) < seq <= k.head ==>
-            (p.snapshot && seq <= k.newest) || (p.from < seq && #[trigger] k.holds(seq)),
+        // Nothing is missed: whatever lies after where the reader stands is in the snapshot or
+        // still held and sent after it.
+        forall|seq: u64| standing(*k, since, known) < seq <= k.head ==>
+            seq <= p.snapshot || (p.from < seq && #[trigger] k.holds(seq)),
         // Nothing is sent twice.
-        p.snapshot ==> p.from == k.newest && k.newest > 0,
-        !p.snapshot ==> p.from == standing(*k, since, same_epoch),
-        // A snapshot is only sent to who needs it.
-        p.snapshot ==> standing(*k, since, same_epoch) == 0 || standing(*k, since, same_epoch) < k.dropped,
+        p.snapshot > 0 ==> p.from == p.snapshot,
+        p.snapshot == 0 ==> p.from == standing(*k, since, known),
+        // The snapshot is one there is, sent only to who needs it.
+        p.snapshot == 0 || p.snapshot == k.newest || (older && p.snapshot == k.dropped),
+        p.snapshot > 0 ==> standing(*k, since, known) == 0 || standing(*k, since, known) < k.dropped,
 {
-    let at = if same_epoch && since <= k.head { since } else { 0 };
+    let at = if known && since <= k.head { since } else { 0 };
     if k.newest > 0 && (at == 0 || at < k.dropped) {
-        Plan { snapshot: true, from: k.newest }
+        let snapshot = if older && k.dropped > 0 { k.dropped } else { k.newest };
+        Plan { snapshot, from: snapshot }
     } else {
-        Plan { snapshot: false, from: at }
+        Plan { snapshot: 0, from: at }
     }
 }
 
@@ -191,24 +324,39 @@ pub fn cut(seqs: &Vec<u64>, sizes: &Vec<u64>, from: u64, head: u64, limit: u64) 
 
 /// Takes a snapshot covering up to `upto`, made by a client that knew the one covering up to
 /// `base`: only if that is still the newest, and only of what the node holds. The node may then
-/// drop what the snapshot before covered, so whoever is past that still reads entry by entry.
-pub fn snapshot(k: &Kept, base: u64, upto: u64) -> (r: Option<Kept>)
+/// drop what the snapshot before covered, so whoever is past that still reads entry by entry. When
+/// the account is `full` it drops all the new one covers.
+pub fn snapshot(k: &Kept, base: u64, upto: u64, full: bool) -> (r: Option<Kept>)
     requires
         k.ok(),
     ensures
         r is Some <==> base == k.newest && k.newest < upto <= k.head,
         r matches Some(after) ==> {
             &&& after.ok()
-            &&& after == (Kept { head: k.head, newest: upto, dropped: k.newest })
-            // What goes is covered by two snapshots.
-            &&& forall|seq: u64| k.holds(seq) && !(#[trigger] after.holds(seq)) ==> seq <= k.newest && seq <= upto
+            &&& after.head == k.head && after.newest == upto
+            &&& after.dropped == if full { upto } else { k.newest }
+            // What goes is covered by the new snapshot, and unless room is short by the one
+            // before it too.
+            &&& forall|seq: u64| k.holds(seq) && !(#[trigger] after.holds(seq)) ==> seq <= upto && (full || seq <= k.newest)
         },
 {
     if base == k.newest && k.newest < upto && upto <= k.head {
-        Some(Kept { head: k.head, newest: upto, dropped: k.newest })
+        Some(Kept { head: k.head, newest: upto, dropped: if full { upto } else { k.newest } })
     } else {
         None
     }
+}
+
+// Clocks.
+
+/// Whether a node takes a batch whose latest stamp is `time`: no more than `skew` ahead of its
+/// clock, or no later than one it took before. So a clock that was wrong once stops nobody after:
+/// by `merge::Clock::tick` a client's next stamp has the latest time it has read, or the time now.
+pub fn timely(time: u64, now: u64, latest: u64, skew: u64) -> (r: bool)
+    ensures
+        r <==> time <= latest || time <= now + skew,
+{
+    time <= latest || time <= now || time - now <= skew
 }
 
 // Replacing the data secret.
