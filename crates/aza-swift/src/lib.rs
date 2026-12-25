@@ -46,6 +46,9 @@ pub enum AzaError {
     Damaged { message: String },
     #[error("file: {message}")]
     File { message: String },
+    /// Reading stopped, because something the person asked for goes first. Read again after it.
+    #[error("stopped for something more urgent")]
+    Stopped,
 }
 
 impl From<aza::Error> for AzaError {
@@ -211,6 +214,60 @@ pub struct DeviceInfo {
     pub label: Option<String>,
     pub master: bool,
     pub current: bool,
+    /// When it was added, in seconds since 1970, by the clock of the device that added it.
+    pub added: u64,
+    /// The device that added it; none for the first master.
+    pub by: Option<String>,
+}
+
+/// One change a device signed, to show before removing it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChangeInfo {
+    /// What `remove_device` takes as `keep`.
+    pub id: String,
+    /// When, in seconds since 1970, as the device that signed it says.
+    pub time: u64,
+    /// `add-device`, `sign-out`, `revoke-client`, `set-handle`, …
+    pub kind: String,
+    /// The device it added or signed out, the client it revoked, or the handle it set.
+    pub subject: Option<String>,
+}
+
+/// A sign-in someone asks for, fetched and checked: what is shown is what `approve` signs.
+#[derive(uniffi::Object)]
+pub struct AzaRequest {
+    request: aza::certificate::Request,
+    elsewhere: bool,
+    /// Another machine showed it, so the certificate goes to the app's server.
+    posts: bool,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl AzaRequest {
+    /// From `aza:approve#req=…`, opened by an app on this phone.
+    #[uniffi::constructor]
+    pub fn from_url(url: String) -> R<Arc<Self>> {
+        let request = aza::certificate::Request::from_approve_url(&url)?;
+        request.validate()?;
+        Ok(Arc::new(AzaRequest { request, elsewhere: false, posts: false }))
+    }
+
+    /// From a QR code another machine shows.
+    #[uniffi::constructor]
+    pub async fn from_qr(qr: String) -> R<Arc<Self>> {
+        let asked = AzaApp::asked(&qr).await?;
+        Ok(Arc::new(AzaRequest { request: asked.request, elsewhere: asked.elsewhere, posts: true }))
+    }
+
+    pub fn info(&self) -> ApprovalInfo {
+        asked(self.request.clone())
+    }
+
+    /// The code was made on another network than this phone's: ask once more. When it's false,
+    /// nothing is known, so never say that the networks are the same.
+    pub fn elsewhere(&self) -> bool {
+        self.elsewhere
+    }
 }
 
 /// An app approval: in effect, or asked for.
@@ -468,11 +525,37 @@ impl AzaClient {
 #[derive(uniffi::Object)]
 pub struct AzaDevice {
     inner: Mutex<AzaApp>,
+    /// How many calls the person waits for are waiting for `inner`; reading makes way for them.
+    urgent: tokio::sync::watch::Sender<usize>,
 }
 
 impl AzaDevice {
     fn wrap(app: AzaApp) -> Arc<Self> {
-        Arc::new(AzaDevice { inner: Mutex::new(app) })
+        Arc::new(AzaDevice { inner: Mutex::new(app), urgent: tokio::sync::watch::Sender::new(0) })
+    }
+
+    /// For what the person asked for: takes its turn before any reading, and stops one under way.
+    async fn first(&self) -> tokio::sync::MutexGuard<'_, AzaApp> {
+        struct Waiting<'a>(&'a tokio::sync::watch::Sender<usize>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.send_modify(|n| *n -= 1);
+            }
+        }
+        self.urgent.send_modify(|n| *n += 1);
+        let _waiting = Waiting(&self.urgent);
+        self.inner.lock().await
+    }
+
+    /// For reading, which may stop anywhere.
+    async fn reading<T>(&self, work: impl AsyncFnOnce(&mut AzaApp) -> R<T>) -> R<T> {
+        let mut urgent = self.urgent.subscribe();
+        let work = async { work(&mut *self.inner.lock().await).await };
+        tokio::select! {
+            biased;
+            _ = urgent.wait_for(|n| *n > 0) => Err(AzaError::Stopped),
+            done = work => done,
+        }
     }
 }
 
@@ -506,7 +589,7 @@ impl AzaDevice {
 
     /// Makes this machine a device after `recover`. Save it then.
     pub async fn join_here(&self, label: String) -> R<()> {
-        Ok(self.inner.lock().await.join_here(&label).await?)
+        Ok(self.first().await.join_here(&label).await?)
     }
 
     pub async fn save(&self) -> Vec<u8> {
@@ -528,53 +611,67 @@ impl AzaDevice {
     /// Reads the newest log and keeps the identity in order (`upkeep`): after a device has
     /// signed itself out, its envelopes, tags and profile record are replaced.
     pub async fn refresh(&self) -> R<()> {
-        self.inner.lock().await.upkeep().await?;
-        Ok(())
+        self.reading(async |app| Ok(app.upkeep().await?)).await
     }
 
     pub async fn devices(&self) -> Vec<DeviceInfo> {
-        self.inner
-            .lock()
-            .await
-            .log()
-            .devices()
+        let app = self.inner.lock().await;
+        let log = app.log();
+        log.devices()
             .into_iter()
-            .map(|d| DeviceInfo { id: hex(&d.id), label: d.label, master: d.master, current: d.current })
+            .map(|d| {
+                let change = log.change(&d.id);
+                DeviceInfo {
+                    id: hex(&d.id),
+                    label: d.label,
+                    master: d.master,
+                    current: d.current,
+                    added: change.map_or(0, |c| c.time),
+                    by: change.and_then(|c| c.by).map(|b| hex(&b)),
+                }
+            })
             .collect()
     }
 
-    /// The app and scopes an `aza:approve#req=…` asks for, to show before approving.
-    pub fn describe_request(&self, url: String) -> R<ApprovalInfo> {
-        let r = aza::certificate::Request::from_approve_url(&url)?;
-        r.validate()?;
-        Ok(asked(r))
+    /// What a device signed, oldest first: pick the last one to trust, and pass it to
+    /// `remove_device`.
+    pub async fn changes(&self, device: String) -> R<Vec<ChangeInfo>> {
+        use aza::change::Body;
+        let app = self.inner.lock().await;
+        Ok(app
+            .changes_by(&unhex(&device)?)
+            .into_iter()
+            .map(|c| ChangeInfo {
+                id: hex(&c.hash()),
+                time: c.time,
+                kind: c.body.type_name().into(),
+                subject: match &c.body {
+                    Body::AddDevice { .. } => Some(hex(&c.hash())),
+                    Body::SignOut { device, .. } | Body::RemoveDevice { device, .. } => Some(hex(device)),
+                    Body::RevokeClient { client } => Some(hex(client)),
+                    Body::SetHandle { handle } => handle.clone(),
+                    _ => None,
+                },
+            })
+            .collect())
     }
 
-    /// Approves `aza:approve#req=…`; returns the app's return URL with the certificate, to open.
-    pub async fn approve_url(&self, url: String) -> R<String> {
-        Ok(self.inner.lock().await.approve_url(&url).await?)
-    }
-
-    /// The app and scopes a request shown as a QR code on another machine asks for, to show
-    /// before approving.
-    pub async fn describe_qr(&self, qr: String) -> R<ApprovalInfo> {
-        let r = AzaApp::qr_request(&qr).await?;
-        r.validate()?;
-        Ok(asked(r))
-    }
-
-    /// Approves a request shown as a QR code on another machine.
-    pub async fn approve_qr(&self, qr: String) -> R<()> {
-        self.inner.lock().await.approve_qr(&qr).await?;
-        Ok(())
+    /// Approves a request: for one opened on this phone, the return URL to open; for one from
+    /// another machine nothing, as its app's server has the certificate.
+    pub async fn approve(&self, request: Arc<AzaRequest>) -> R<Option<String>> {
+        let mut app = self.first().await;
+        if request.posts {
+            app.approve_asked(&request.request).await?;
+            return Ok(None);
+        }
+        let cert = app.approve(&request.request).await?;
+        Ok(Some(aza::certificate::return_with_certificate(&request.request.return_url, &cert)))
     }
 
     /// The approvals in effect: those whose approving device is still current and whose client
     /// hasn't been revoked.
     pub async fn approvals(&self) -> R<Vec<ApprovalInfo>> {
-        let mut app = self.inner.lock().await;
-        let list = app.approval_list().await?;
-        let log = app.log().clone();
+        let (list, log) = self.reading(async |app| Ok((app.approval_list().await?, app.log().clone()))).await?;
         Ok(list
             .into_iter()
             .filter(|a| a.certificate.check(&log).is_ok())
@@ -590,7 +687,7 @@ impl AzaDevice {
     }
 
     pub async fn revoke_client(&self, client: String) -> R<()> {
-        self.inner.lock().await.revoke_client(&unhex(&client)?).await?;
+        self.first().await.revoke_client(&unhex(&client)?).await?;
         Ok(())
     }
 
@@ -602,42 +699,46 @@ impl AzaDevice {
 
     /// Approves a new device from its pairing QR code; returns its device ID.
     pub async fn approve_pairing(&self, qr: String) -> R<String> {
-        Ok(hex(&self.inner.lock().await.approve_pairing(&qr).await?))
+        Ok(hex(&self.first().await.approve_pairing(&qr).await?))
     }
 
     /// Signs out a device, endorsing every post made through its approvals.
     pub async fn sign_out(&self, device: String) -> R<()> {
-        self.inner.lock().await.sign_out(&unhex(&device)?, Endorse::AllExcept(Vec::new())).await?;
+        self.first().await.sign_out(&unhex(&device)?, Endorse::AllExcept(Vec::new())).await?;
         Ok(())
     }
 
     pub async fn profile(&self) -> R<ProfileInfo> {
-        let mut a = self.inner.lock().await;
-        a.refresh().await?;
-        let log = a.log().clone();
-        profile_of(a.node(), &log).await
+        self.reading(async |a| {
+            a.refresh().await?;
+            let log = a.log().clone();
+            profile_of(a.node(), &log).await
+        })
+        .await
     }
 
     /// The profile picture's image, checked against its hash.
     pub async fn picture(&self) -> R<Option<Vec<u8>>> {
-        let a = self.inner.lock().await;
-        let records = a.node().get_profile(&a.identity).await?;
-        let Some(pic) = aza::profile::choose(&records, a.log()).and_then(|p| p.picture()) else { return Ok(None) };
-        Ok(a.node().get_blob(&a.identity, &pic.hash).await?)
+        self.reading(async |a| {
+            let records = a.node().get_profile(&a.identity).await?;
+            let Some(pic) = aza::profile::choose(&records, a.log()).and_then(|p| p.picture()) else { return Ok(None) };
+            Ok(a.node().get_blob(&a.identity, &pic.hash).await?)
+        })
+        .await
     }
 
     pub async fn set_name(&self, name: String) -> R<()> {
-        self.inner.lock().await.set_name(&name).await?;
+        self.first().await.set_name(&name).await?;
         Ok(())
     }
 
     pub async fn set_picture(&self, image: Vec<u8>, image_type: String) -> R<()> {
-        self.inner.lock().await.set_picture(&image, &image_type).await?;
+        self.first().await.set_picture(&image, &image_type).await?;
         Ok(())
     }
 
     pub async fn set_handle(&self, handle: Option<String>) -> R<()> {
-        self.inner.lock().await.set_handle(handle.as_deref()).await?;
+        self.first().await.set_handle(handle.as_deref()).await?;
         Ok(())
     }
 
@@ -653,7 +754,7 @@ impl AzaDevice {
 
     /// Opens the master's backup file for this session, to make repairs.
     pub async fn open_master(&self, file: Vec<u8>, password: String) -> R<()> {
-        self.inner.lock().await.open_master(&file, &password).await?;
+        self.first().await.open_master(&file, &password).await?;
         Ok(())
     }
 
@@ -663,15 +764,14 @@ impl AzaDevice {
             Some(k) => Some(unhex(&k)?),
             None => None,
         };
-        self.inner.lock().await.remove_device(&unhex(&device)?, keep, Endorse::AllExcept(Vec::new())).await?;
+        self.first().await.remove_device(&unhex(&device)?, keep, Endorse::AllExcept(Vec::new())).await?;
         Ok(())
     }
 
     /// Seals under the current data secret whatever an interrupted replacement, or one by an older
     /// aza app, left under an earlier one. Reads everything the account holds.
     pub async fn reencrypt_stale(&self) -> R<()> {
-        self.inner.lock().await.reencrypt_stale().await?;
-        Ok(())
+        self.reading(async |app| Ok(app.reencrypt_stale().await?)).await
     }
 
     pub async fn contact_requests(&self) -> R<Vec<ContactRequestInfo>> {
@@ -717,6 +817,16 @@ impl AzaPairing {
     #[uniffi::constructor]
     pub async fn start(node: String, label: String) -> R<Arc<Self>> {
         Ok(Arc::new(AzaPairing { inner: Pairing::start(&node, &label).await? }))
+    }
+
+    /// A pairing saved with `save`: the app was closed while its code was showing.
+    #[uniffi::constructor]
+    pub fn load(saved: Vec<u8>) -> R<Arc<Self>> {
+        Ok(Arc::new(AzaPairing { inner: Pairing::load_from_keychain(&saved)? }))
+    }
+
+    pub fn save(&self) -> Vec<u8> {
+        self.inner.save_for_keychain()
     }
 
     pub fn qr(&self) -> String {

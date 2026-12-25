@@ -23,5 +23,5 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 aza = { workspace = true, features = ["keychain"] }
 thiserror = "2.0.21"
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
 uniffi = { version = "0.33.0", features = ["tokio"] }

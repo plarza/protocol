@@ -31,7 +31,7 @@ libcrux-traits = "0.0.10"
 reqwest = { workspace = true, optional = true }
 serde_json = { version = "1.0.154", optional = true }
 thiserror = "2.0.21"
-tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+tokio = { workspace = true, optional = true, features = ["macros", "rt", "time"] }
 url = "2.5.9"
 
 # In a browser, randomness comes from crypto.getRandomValues.

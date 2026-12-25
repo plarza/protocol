@@ -135,7 +135,43 @@ impl Joined {
     }
 }
 
+/// A request another machine showed as a QR code, fetched and checked once: what the person is
+/// shown is what is approved.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub request: Request,
+    /// The app's server says the code was made on another network than this one (`aza-asked-from`).
+    /// Never the opposite: that it wasn't is as true for a stranger in the same café.
+    pub elsewhere: bool,
+}
+
 impl Pairing {
+    /// Everything to go on with after the app was closed, for the operating system's keychain only.
+    #[cfg(feature = "keychain")]
+    pub fn save_for_keychain(&self) -> Vec<u8> {
+        Value::map([
+            ("url", self.url.as_str().into()),
+            ("qr", self.qr.as_str().into()),
+            ("key", self.key.secret().to_vec().into()),
+            ("enc", self.enc.secret().to_vec().into()),
+        ])
+        .to_bytes()
+    }
+
+    #[cfg(feature = "keychain")]
+    pub fn load_from_keychain(bytes: &[u8]) -> Result<Pairing> {
+        let read = || {
+            let v = Value::from_bytes(bytes)?;
+            Some(Pairing {
+                url: v.get("url")?.as_text()?.into(),
+                qr: v.get("qr")?.as_text()?.into(),
+                key: SigningKey::from_bytes(v.get("key")?.as_bytes()?)?,
+                enc: EncKey::from_bytes(v.get("enc")?.as_bytes()?)?,
+            })
+        };
+        read().ok_or(Error::Malformed("saved pairing"))
+    }
+
     /// Makes this machine's keys and stores the public ones on a node for ten minutes; `qr` is
     /// what the QR code shows: the pairing URL and the keys' hash.
     pub async fn start(node: &str, label: &str) -> Result<Pairing> {
@@ -1007,9 +1043,14 @@ impl AzaApp {
     /// device can store, stops nothing: this device's copy stands in for it. The same copy adds
     /// what a node put back from an older one has forgotten.
     async fn read_own(&mut self, name: &str) -> Result<Option<(u64, Value)>> {
-        let page = self.node.get_sync(&self.identity, AZA_APP, 0, &self.signer()).await?;
+        let items = self.node.get_sync(&self.identity, AZA_APP, 0, &self.signer()).await?.items;
+        self.take_own(SyncItem::latest(items), name).await
+    }
+
+    /// The same, from the aza app's items already read.
+    async fn take_own(&mut self, items: Vec<SyncItem>, name: &str) -> Result<Option<(u64, Value)>> {
         let kept = self.own.get(name).cloned();
-        let Some(item) = SyncItem::latest(page.items).into_iter().find(|i| i.name == name) else {
+        let Some(item) = items.into_iter().find(|i| i.name == name) else {
             return Ok(kept.map(|(_, value)| (0, value)));
         };
         let opened = match self.data_secret(&item.secret).await {
@@ -1057,7 +1098,12 @@ impl AzaApp {
     /// The certificates in effect, each with the label its request carried: the `approvals`
     /// item, a list of `{certificate, label}` (section 7).
     pub async fn approval_list(&mut self) -> Result<Vec<Approval>> {
-        let Some((_, v)) = self.read_own(APPROVALS).await? else { return Ok(Vec::new()) };
+        let read = self.read_own(APPROVALS).await?;
+        Ok(self.approvals_in(read.as_ref()))
+    }
+
+    fn approvals_in(&self, read: Option<&(u64, Value)>) -> Vec<Approval> {
+        let Some((_, v)) = read else { return Vec::new() };
         // What isn't an approval stops none that is.
         let one = |a: &Value| {
             Some(Approval {
@@ -1067,11 +1113,15 @@ impl AzaApp {
         };
         // This device's older copy may still have one that was revoked since.
         let all = v.as_array().unwrap_or_default().iter().filter_map(one);
-        Ok(all.filter(|a| !self.log.is_revoked(&a.certificate.client_fp())).collect())
+        all.filter(|a| !self.log.is_revoked(&a.certificate.client_fp())).collect()
     }
 
     async fn save_approvals(&mut self, approvals: &[Approval]) -> Result<()> {
         let version = self.read_own(APPROVALS).await?.map_or(0, |(v, _)| v);
+        self.save_approvals_after(version, approvals).await
+    }
+
+    async fn save_approvals_after(&mut self, version: u64, approvals: &[Approval]) -> Result<()> {
         let list = Value::Array(
             approvals
                 .iter()
@@ -1183,10 +1233,19 @@ impl AzaApp {
     /// writes the client's envelopes.
     pub async fn approve(&mut self, request: &Request) -> Result<Certificate> {
         request.validate()?;
-        self.refresh().await?;
+        // The newest log and the aza app's own items, asked for at once, and the items only once.
+        let (node, signer, identity) = (self.node.clone(), self.signer(), self.identity);
+        let (log, page) = tokio::join!(self.refresh(), node.get_sync(&identity, AZA_APP, 0, &signer));
+        log?;
+        let read = if self.node.url == node.url {
+            self.take_own(SyncItem::latest(page?.items), APPROVALS).await?
+        } else {
+            self.read_own(APPROVALS).await?
+        };
         self.log.require_readable()?;
-        let mut approvals = self.approval_list().await?;
-        approvals.retain(|a| a.certificate.check(&self.log).is_ok());
+        let mut approvals = self.approvals_in(read.as_ref());
+        // A client that asks twice, because its answer got lost, stays one client.
+        approvals.retain(|a| a.certificate.check(&self.log).is_ok() && a.certificate.client != request.client);
         if approvals.len() >= MAX_APPROVALS {
             return Err(Error::Refused("64 approvals are already in effect".into()));
         }
@@ -1201,14 +1260,15 @@ impl AzaApp {
         };
         let cert = Certificate::sign(grant, now(), self.device.id, &self.device.key)?;
         approvals.push(Approval { certificate: cert.clone(), label: request.label.clone() });
-        self.save_approvals(&approvals).await?;
+        // On the list before anything can use it: what is approved can always be revoked.
+        self.save_approvals_after(read.map_or(0, |(version, _)| version), &approvals).await?;
         let mut secrets = Vec::new();
         for name in self.log.announced_secrets() {
             if let Ok(s) = self.data_secret(&name).await {
                 secrets.push((name, s));
             }
         }
-        let contacts = self.contact_secrets().await?;
+        let contacts = if cert.has(RECEIVE) { self.contact_secrets().await? } else { Vec::new() };
         let envs = self.client_envelopes(&cert, &secrets, &contacts)?;
         if !envs.is_empty() {
             self.node.post_envelopes(&self.identity, &envs, &self.signer()).await?;
@@ -1230,6 +1290,11 @@ impl AzaApp {
     /// The request a QR code from another machine names: fetched from the app's well-known URL
     /// and checked against the QR code's hash and the app it names.
     pub async fn qr_request(qr: &str) -> Result<Request> {
+        Ok(Self::asked(qr).await?.request)
+    }
+
+    /// `qr_request`, with what the app's server says about where the code was made.
+    pub async fn asked(qr: &str) -> Result<Asked> {
         let (url, hash) = certificate::parse_qr_payload(qr)?;
         let parsed = url::Url::parse(&url).map_err(|_| Error::Malformed("request URL"))?;
         if parsed.scheme() != "https" || !parsed.path().starts_with("/.well-known/aza/request/") {
@@ -1237,6 +1302,7 @@ impl AzaApp {
         }
         let response = crate::node::send(crate::node::http().get(&url), Vec::new()).await?;
         check_qr_status(response.status())?;
+        let elsewhere = response.headers().get("aza-asked-from").is_some_and(|v| v == "elsewhere");
         let bytes = crate::node::bytes(response).await?;
         if sha256(&bytes) != hash {
             return Err(Error::Refused("request doesn't match the QR code".into()));
@@ -1245,16 +1311,21 @@ impl AzaApp {
         if parsed.host_str() != Some(request.app.as_str()) {
             return Err(Error::Refused("request isn't hosted by its app".into()));
         }
-        Ok(request)
+        request.validate()?;
+        Ok(Asked { request, elsewhere })
     }
 
     /// The other-machine path: fetches the request the QR code names (`qr_request`), approves it
     /// and posts the certificate to its return URL.
     pub async fn approve_qr(&mut self, qr: &str) -> Result<Certificate> {
-        let request = Self::qr_request(qr).await?;
-        let cert = self.approve(&request).await?;
+        self.approve_asked(&Self::qr_request(qr).await?).await
+    }
+
+    /// The same for a request already fetched and shown.
+    pub async fn approve_asked(&mut self, request: &Request) -> Result<Certificate> {
+        let cert = self.approve(request).await?;
         let post = crate::node::http().post(&request.return_url).header("content-type", "application/cbor");
-        crate::node::send(post, cert.to_bytes()).await?.error_for_status()?;
+        check_qr_status(crate::node::send(post, cert.to_bytes()).await?.status())?;
         Ok(cert)
     }
 
