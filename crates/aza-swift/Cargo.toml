@@ -14,9 +14,14 @@ name = "aza_kit"
 [[bin]]
 name = "uniffi-bindgen"
 path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# The generator, for scripts/build-swift.sh. Apps that hold this crate don't compile it.
+bindgen = ["uniffi/cli"]
 
 [dependencies]
 aza = { workspace = true, features = ["keychain"] }
 thiserror = "2.0.21"
 tokio = { workspace = true, features = ["sync"] }
-uniffi = { version = "0.33.0", features = ["cli", "tokio"] }
+uniffi = { version = "0.33.0", features = ["tokio"] }

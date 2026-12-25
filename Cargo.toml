@@ -59,3 +59,32 @@ tokio = "1.54.1"
 # Argon2id at 64 MiB and ML-DSA are unusable unoptimised; keep dependencies fast in debug builds.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Macros, and what they are made of, run for a moment while building: optimising them took far
+# longer than they run. Without debug info, macOS lets Forge share them between checkouts.
+[profile.dev.build-override]
+debug = false
+[profile.dev.package]
+askama_macros = { opt-level = 0 }
+async-trait = { opt-level = 0 }
+clap_derive = { opt-level = 0 }
+displaydoc = { opt-level = 0 }
+libcrux-macros = { opt-level = 0 }
+proc-macro2 = { opt-level = 0 }
+quote = { opt-level = 0 }
+scroll_derive = { opt-level = 0 }
+serde_derive = { opt-level = 0 }
+syn = { opt-level = 0 }
+synstructure = { opt-level = 0 }
+thiserror-impl = { opt-level = 0 }
+tokio-macros = { opt-level = 0 }
+unicode-ident = { opt-level = 0 }
+uniffi_internal_macros = { opt-level = 0 }
+uniffi_macros = { opt-level = 0 }
+verus_builtin_macros = { opt-level = 0 }
+verus_prettyplease = { opt-level = 0 }
+verus_state_machines_macros = { opt-level = 0 }
+verus_syn = { opt-level = 0 }
+yoke-derive = { opt-level = 0 }
+zerofrom-derive = { opt-level = 0 }
+zerovec-derive = { opt-level = 0 }
