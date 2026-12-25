@@ -175,7 +175,7 @@ impl Client {
             (Some(cert), Some(node)) => {
                 let node = NodeClient::new(node.as_text().ok_or_else(bad)?)?;
                 let signer = Signer { identity: cert.identity, by: key.fingerprint(), key: key.clone() };
-                let shared = Shared::new(&app, signer, enc.clone(), node.clone());
+                let shared = Shared::new(&app, signer, enc.clone(), cert.clone(), node.clone());
                 if let Some(log) = v.get("log") {
                     let changes = log.as_array().ok_or_else(bad)?.iter();
                     let changes = changes.map(|c| crate::change::Change::from_value(c.clone()));
@@ -267,7 +267,7 @@ impl Client {
         cert.check(&log)?;
         let signer = Signer { identity: cert.identity, by: self.fingerprint(), key: self.key.clone() };
         node.post_certificate(&cert, &signer).await?;
-        let shared = Shared::new(&self.app, signer, self.enc.clone(), node.clone());
+        let shared = Shared::new(&self.app, signer, self.enc.clone(), cert.clone(), node.clone());
         shared.set_log(Arc::new(log), node);
         self.certificate = Some(cert);
         self.shared = Some(Arc::new(shared));

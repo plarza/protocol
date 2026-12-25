@@ -118,8 +118,8 @@ pub struct AzaPage {
     pub tail_bytes: u64,
 }
 
-impl From<journal::Page> for AzaPage {
-    fn from(p: journal::Page) -> AzaPage {
+impl AzaPage {
+    async fn of(p: journal::Page) -> R<AzaPage> {
         let entry = |e| match e {
             journal::Entry::Batch { seq, writer, n, time, data } => {
                 AzaEntry::Batch { seq, writer: hex(&writer), n, time, data }
@@ -127,8 +127,12 @@ impl From<journal::Page> for AzaPage {
             journal::Entry::Item { seq, name, version, data } => AzaEntry::Item { seq, name, version, data },
             journal::Entry::Unreadable { seq } => AzaEntry::Unreadable { seq },
         };
-        AzaPage {
-            snapshot: p.snapshot.map(|s| s.parts),
+        let snapshot = match p.snapshot {
+            Some(s) => Some(s.parts().await?),
+            None => None,
+        };
+        Ok(AzaPage {
+            snapshot,
             entries: p.entries.into_iter().map(entry).collect(),
             cursor: p.cursor.to_bytes(),
             more: p.more,
@@ -144,7 +148,7 @@ impl From<journal::Page> for AzaPage {
             base: p.base,
             tail_batches: p.tail.batches,
             tail_bytes: p.tail.bytes,
-        }
+        })
     }
 }
 
@@ -347,7 +351,7 @@ impl AzaClient {
     /// starts from the beginning.
     pub async fn sync(&self, cursor: Option<Vec<u8>>, append: Option<AzaAppend>) -> R<AzaPage> {
         let append = append.as_ref().map(|a| journal::Append { n: a.n, time: a.time, data: &a.data });
-        Ok(self.journal().await?.sync(&self::cursor(cursor)?, append).await?.into())
+        AzaPage::of(self.journal().await?.sync(&self::cursor(cursor)?, append).await?).await
     }
 
     /// Tells of changes after `cursor` as other clients store them. Sync first.

@@ -170,8 +170,6 @@ async fn scopes_apps_and_revocation_hold_for_journals() {
     let request = aza::journal::SyncRequest { append: Some(forged), ..Default::default() };
     assert_eq!(status(nc.post_journal(ours, &request, &writer.signer().unwrap()).await.unwrap_err()), 403);
     // The home node takes no journal from elsewhere, not even from a device.
-    let portion = nc.get_portion(ours, 0, &device(&a)).await.unwrap();
-    assert_eq!(status(nc.post_portion(ours, &portion, &device(&a)).await.unwrap_err()), 403);
     a.revoke_client(&writer.fingerprint()).await.unwrap();
     assert_eq!(status(read(&writer).await.unwrap_err()), 403);
     assert_eq!(status(write(&writer, "a", b"3").await.unwrap_err()), 403);
@@ -195,14 +193,14 @@ async fn a_new_device_starts_from_the_snapshot() {
     assert_eq!(j.snapshot(&page.cursor, page.base, parts(&behind)).await.unwrap(), SnapshotOutcome::Stale);
     write(&c, "n8", &[8]).await.unwrap();
     let fresh = j.sync(&Cursor::START, None).await.unwrap();
-    assert_eq!((fresh.snapshot.as_ref().unwrap().parts.len(), fresh.entries.len()), (8, 1));
+    assert_eq!((fresh.snapshot.as_ref().unwrap().len(), fresh.entries.len()), (8, 1));
     assert_eq!(fresh.tail.batches, 1);
     assert!(!fresh.rewound);
     // Whoever is only a little behind reads on entry by entry, past this snapshot and the next.
     let old = behind.clone();
     let page = j.sync(&behind.cursor(), None).await.unwrap();
     assert!(page.snapshot.is_none() && page.entries.len() == 1);
-    behind.apply(page.clone());
+    behind.apply(page.clone()).await;
     assert_eq!(j.snapshot(&page.cursor, page.base, parts(&behind)).await.unwrap(), SnapshotOutcome::Stored);
     write(&c, "n9", &[9]).await.unwrap();
     let page = j.sync(&old.cursor(), None).await.unwrap();
@@ -365,9 +363,10 @@ async fn moving_home_takes_journals_snapshots_and_files_along() {
     let path = format!("{old}/aza/v1/export/{}", aza::node::hex(&a.identity));
     assert_eq!(reqwest::get(path).await.unwrap().status().as_u16(), 401);
     a.move_home(&new).await.unwrap();
-    // The client goes along, its place in the journal and its count of batches still good.
+    // The client goes along, its count of batches still good. Its place isn't: the new home gives
+    // out positions of its own, so it reads from the start once.
     let page = j.sync(&notes.cursor(), None).await.unwrap();
-    assert_eq!((page.entries.len(), page.last_n, page.rewound), (1, 5, false));
+    assert_eq!((page.entries.len(), page.last_n, page.rewound), (1, 5, true));
     assert_eq!(read(&c).await.unwrap(), before);
     assert!(j.read_file(&file, 0, 1 << 23).await.unwrap() == noise(MAX_PART + 5, 9));
     write(&c, "new home", b"works").await.unwrap();
@@ -519,7 +518,7 @@ async fn data_from_the_released_node_and_client_carries_over() {
         assert!(Stamp::of_item(2) > Stamp::of_item(1));
         // Imported, then covered by a snapshot: the next device doesn't see items at all.
         let mut notes = Notes::default();
-        notes.apply(page.clone());
+        notes.apply(page.clone()).await;
         let parts: Vec<Vec<u8>> = notes.notes.iter().map(|(k, v)| note(k, v)).collect();
         assert_eq!(j.snapshot(&page.cursor, page.base, parts).await.unwrap(), SnapshotOutcome::Stored);
         let page = j.sync(&Cursor::START, None).await.unwrap();
@@ -543,14 +542,15 @@ async fn data_from_the_released_node_and_client_carries_over() {
     let mut config = aza_node_old::Config::new(&url);
     config.db = Some(db.to_str().unwrap().into());
     let old_node = tokio::spawn(aza_node_old::serve(config, listener));
-    timeline.write("fixes/2026-03", 3, b"while rolled back").await.unwrap();
+    // It takes no edit either that would lose once the node goes forward.
+    assert!(timeline.write("fixes/2026-03", 3, b"while rolled back").await.is_err());
     assert_eq!(timeline.read_all().await.unwrap().len(), again.len());
     old_node.abort();
     tokio::time::sleep(Duration::from_millis(256)).await;
     let (_, _stop, _) = node_at(&db, port).await;
     let mut notes = Notes::default();
     notes.read(&c).await.unwrap();
-    assert_eq!(notes.notes["fixes/2026-03"], b"while rolled back");
+    assert_ne!(notes.notes["fixes/2026-03"], b"while rolled back");
     assert_eq!(notes.notes["new"], b"in the journal");
     // What the account holds is counted as it is, whichever node wrote it.
     let count = rusqlite_usage(&db);

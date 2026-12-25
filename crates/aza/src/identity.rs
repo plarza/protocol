@@ -20,6 +20,9 @@ pub struct Device {
     pub current: bool,
 }
 
+/// The most changes `prev` names in one that isn't the master's repair (section 11).
+pub const MAX_PREV: usize = 1 << 8;
+
 #[derive(Clone)]
 pub struct Identity {
     pub id: Hash,
@@ -46,10 +49,22 @@ impl Identity {
     /// change that differ only in `sig` are one change, and the reading keeps a copy whose
     /// signature is valid.
     pub fn read_with_work(id: Hash, changes: impl IntoIterator<Item = Change>, min_work: u32) -> Result<Identity> {
+        Identity::read_known(id, Vec::new(), changes, min_work)
+    }
+
+    /// The same for a log of which some changes were `known` before, their signatures checked then
+    /// against the same log: a change's signer never changes, so they aren't checked again.
+    pub fn read_known(
+        id: Hash,
+        known: impl IntoIterator<Item = Change>,
+        changes: impl IntoIterator<Item = Change>,
+        min_work: u32,
+    ) -> Result<Identity> {
+        let mut checked = 0;
         let mut list: Vec<Change> = Vec::new();
         let mut copies: Vec<Vec<Change>> = Vec::new();
         let mut by_hash: HashMap<Hash, usize> = HashMap::new();
-        for c in changes {
+        for (c, before) in known.into_iter().map(|c| (c, true)).chain(changes.into_iter().map(|c| (c, false))) {
             let ours = match c.body {
                 Body::Genesis { .. } => c.hash() == id,
                 _ => c.identity == Some(id),
@@ -63,6 +78,9 @@ impl Identity {
                     by_hash.insert(c.hash(), list.len());
                     list.push(c);
                     copies.push(Vec::new());
+                    if before {
+                        checked = list.len();
+                    }
                 }
             }
         }
@@ -117,6 +135,10 @@ impl Identity {
                 Signer::Nobody => None,
             };
             let Some(key) = key.map(<[u8]>::to_vec) else { continue };
+            if i < checked {
+                input[i].sig_ok = true;
+                continue;
+            }
             if !list[i].verify_with(&key)
                 && let Some(valid) = copies[i].iter().find(|c| c.verify_with(&key))
             {
@@ -291,6 +313,20 @@ impl Identity {
         self.heads_excluding(&[])
     }
 
+    /// The heads a change that is no repair lists: at most `MAX_PREV` of them, first those that know
+    /// the devices it is by and about. A thief can make more, and a node would refuse a change that
+    /// names them all. The next change takes in more of them.
+    pub fn heads_for(&self, devices: &[Hash]) -> Vec<Hash> {
+        let mut heads = self.heads();
+        if heads.len() > MAX_PREV {
+            let known = |h: &Hash| devices.iter().filter(|d| *d == h || self.is_ancestor(d, h)).count();
+            heads.sort_by_key(|h| std::cmp::Reverse(known(h)));
+            heads.truncate(MAX_PREV);
+            heads.sort();
+        }
+        heads
+    }
+
     /// Heads of the log once `disowned` changes and everything descending from them are left
     /// out, for a handoff after a theft (section 4). Decided by the verified `aza_core::heads`.
     pub fn heads_excluding(&self, disowned: &[Hash]) -> Vec<Hash> {
@@ -316,6 +352,7 @@ impl Identity {
             &reading.links,
             &reading.master_change,
             &reading.applied,
+            &reading.sign_out.iter().map(Option::is_some).collect(),
             &flags(held),
             &flags(fresh),
         );
@@ -323,6 +360,18 @@ impl Identity {
             .filter(|&i| kept[i] && fresh.contains(&self.changes[i].hash()))
             .map(|i| self.changes[i].hash())
             .collect()
+    }
+
+    /// Whether a change is the master's and repairs the identity, which a log has room of its own
+    /// for (section 11).
+    pub fn is_repair(&self, hash: &Hash) -> bool {
+        self.is_master_change(hash)
+            && self.change(hash).is_some_and(|c| {
+                matches!(
+                    c.body,
+                    Body::RemoveDevice { .. } | Body::NewSecret { .. } | Body::SetMaster { .. } | Body::Genesis { .. }
+                )
+            })
     }
 
     /// Whether change `a` is an ancestor of change `b`.

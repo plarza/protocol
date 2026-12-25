@@ -10,12 +10,13 @@ use crate::error::{Error, Result};
 use crate::identity::{Device, Identity};
 use crate::journal::{Place, Rewrite, Stored, log_digest};
 use crate::message::{Acceptance, ContactRequest, InboxItem};
+use crate::moving::{self, Arrival, Departure, Row, Settle};
 use crate::node::{Inbox, NodeClient, PairingKeys, PairingReply, Signer};
 use crate::profile::{self, Picture, Profile};
 use crate::record::{Endorsement, Record};
 use crate::saved::{self, StorageKey};
 use crate::work::{MIN_WORK, work};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // This response comes from the app hosting the request, not the account node.
 fn check_qr_status(status: reqwest::StatusCode) -> Result<()> {
@@ -64,6 +65,16 @@ pub struct Keys {
 pub struct ContactSecret {
     pub secret: Hash,
     pub generation: u64,
+}
+
+/// What a move to another node couldn't take along.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    /// Chunks of files the old home lists but doesn't have whole: app and name. An app that still
+    /// has such a file puts it again.
+    pub lost_chunks: Vec<(String, Hash)>,
+    /// Rows left out: damaged, or nothing of this identity's.
+    pub damaged: u64,
 }
 
 /// Which records a sign-out, removal or handoff endorses.
@@ -434,13 +445,17 @@ impl AzaApp {
     pub async fn refresh(&mut self) -> Result<&Identity> {
         for _ in 0..4 {
             let new = self.node.get_log_if_new(&self.identity, &log_digest(self.log.changes())).await?;
-            self.moving = false;
+            let here = Some(self.node.url.clone());
+            let mut theirs = self.log.home();
             if !new.is_empty() {
-                let all = new.iter().chain(self.log.changes()).cloned().collect::<Vec<_>>();
-                self.log = Identity::read(self.identity, all)?;
-                let here = Some(self.node.url.clone());
-                self.moving = self.log.home() == here && Identity::read(self.identity, new)?.home() != here;
+                theirs = Identity::read(self.identity, new.iter().cloned())?.home();
+                self.log = Identity::read(self.identity, new.into_iter().chain(self.log.changes().iter().cloned()))?;
             }
+            // The home the log names is one once it says so itself, or it could be here alone that
+            // someone put the log.
+            self.moving = here.is_some() && self.log.home() == here && {
+                theirs != here || self.log.previous_home().is_some() && self.node.is_arriving(&self.identity).await?
+            };
             match self.log.home() {
                 Some(home) if home != self.node.url => self.node = NodeClient::new(&home)?,
                 _ => break,
@@ -452,16 +467,28 @@ impl AzaApp {
     /// Signs and uploads a change, after downloading the newest log so as not to leave out
     /// legitimate changes it hadn't seen yet.
     async fn sign_change(&mut self, body: Body, as_master: bool) -> Result<Change> {
-        self.refresh().await?;
+        self.refresh_home().await?;
         if !matches!(body, Body::SignOut { .. } | Body::RemoveDevice { .. }) {
             self.log.require_readable()?;
         }
         let keys = if as_master { self.master_keys()?.clone() } else { self.device.clone() };
+        // A repair names every head, however many a thief made.
+        let repairs = as_master && matches!(body, Body::RemoveDevice { .. } | Body::NewSecret { .. });
+        let prev = match &body {
+            _ if repairs => self.log.heads(),
+            Body::SignOut { device, .. } => self.log.heads_for(&[keys.id, *device]),
+            _ => self.log.heads_for(&[keys.id]),
+        };
         let change =
-            Unsigned { identity: Some(self.identity), prev: self.log.heads(), time: now(), by: Some(keys.id), body }
-                .sign(&keys.key);
+            Unsigned { identity: Some(self.identity), prev, time: now(), by: Some(keys.id), body }.sign(&keys.key);
         self.upload(std::slice::from_ref(&change)).await?;
         Ok(change)
+    }
+
+    /// `refresh`, and finishes a move first: what is signed now has to count at the node clients ask.
+    async fn refresh_home(&mut self) -> Result<()> {
+        self.refresh().await?;
+        self.finish_move().await.map(drop)
     }
 
     async fn upload(&mut self, changes: &[Change]) -> Result<()> {
@@ -612,9 +639,7 @@ impl AzaApp {
         if !self.log.is_current(&self.device.id) {
             return Ok(());
         }
-        if self.moving {
-            self.finish_move().await?;
-        }
+        self.finish_move().await?;
         // The profile record readers use now, to sign again should its device leave.
         self.profile().await?;
         let current: Vec<Hash> = self.log.current_devices().iter().map(|d| d.id).collect();
@@ -632,7 +657,7 @@ impl AzaApp {
         self.master_keys()?;
         self.hold_secrets().await?;
         let (root, endorsement) = self.endorsement_for(device, &endorse).await?;
-        self.refresh().await?;
+        self.refresh_home().await?;
         let add = self.log.change(device).ok_or(Error::NotFound("that device's add-device change".into()))?.hash();
         let mut prev = self.log.heads();
         if !prev.contains(&add) && !prev.iter().any(|h| self.log.is_ancestor(&add, h)) {
@@ -792,7 +817,7 @@ impl AzaApp {
     /// current device and `read` client, and re-encrypts all sync data under the new app keys.
     pub async fn replace_data_secret(&mut self) -> Result<Hash> {
         let master = self.master_keys()?.clone();
-        self.refresh().await?;
+        self.refresh_home().await?;
         let mut old = HashMap::new();
         for name in self.log.announced_secrets() {
             if let Ok(s) = self.data_secret(&name).await {
@@ -868,7 +893,7 @@ impl AzaApp {
 
     /// Every app with data on the home node.
     async fn apps_with_data(&self) -> Result<Vec<String>> {
-        Ok(self.node.get_export(&self.identity, &self.signer()).await?.apps)
+        Ok(self.node.get_departure(&self.identity, &self.signer()).await?.apps)
     }
 
     // The aza app's own sync data: approvals and contact secrets.
@@ -1086,9 +1111,9 @@ impl AzaApp {
         if parsed.scheme() != "https" || !parsed.path().starts_with("/.well-known/aza/request/") {
             return Err(Error::Refused("request URL isn't an app's well-known request".into()));
         }
-        let response = crate::node::http().get(&url).send().await?;
+        let response = crate::node::send(crate::node::http().get(&url), Vec::new()).await?;
         check_qr_status(response.status())?;
-        let bytes = response.bytes().await?;
+        let bytes = crate::node::bytes(response).await?;
         if sha256(&bytes) != hash {
             return Err(Error::Refused("request doesn't match the QR code".into()));
         }
@@ -1104,13 +1129,8 @@ impl AzaApp {
     pub async fn approve_qr(&mut self, qr: &str) -> Result<Certificate> {
         let request = Self::qr_request(qr).await?;
         let cert = self.approve(&request).await?;
-        crate::node::http()
-            .post(&request.return_url)
-            .header("content-type", "application/cbor")
-            .body(cert.to_bytes())
-            .send()
-            .await?
-            .error_for_status()?;
+        let post = crate::node::http().post(&request.return_url).header("content-type", "application/cbor");
+        crate::node::send(post, cert.to_bytes()).await?.error_for_status()?;
         Ok(cert)
     }
 
@@ -1441,118 +1461,209 @@ impl AzaApp {
 
     // Moving.
 
-    /// Moves everything to a new home node, then signs a `set-home` and uploads it to both. Once
-    /// the old node has that, it takes nothing new for journals, and what it took meanwhile is
-    /// moved too. If this is stopped at any point, `finish_move` (which `upkeep` calls) or moving
-    /// again goes on from there: the old node keeps everything, and the logs say what is left.
-    pub async fn move_home(&mut self, new_node: &str) -> Result<Change> {
+    /// Moves everything to a new home node. That one says first whether it takes it; then the
+    /// `set-home` is signed, from which on the old one takes nothing new; then everything is
+    /// copied, and put in place whole. Until it is, apps can read but not write. Stopped at any
+    /// point, `finish_move` (which `upkeep` calls, on any device) starts the copy again, and
+    /// `cancel_move` goes back.
+    pub async fn move_home(&mut self, new_node: &str) -> Result<Moved> {
         let target = NodeClient::new(new_node)?;
         self.refresh().await?;
         if self.moving {
-            self.finish_move().await?;
+            let moved = self.finish_move().await?;
+            if self.node.url == target.url {
+                return Ok(moved.unwrap_or_default());
+            }
         }
         if self.node.url == target.url {
-            let set = |c: &&Change| matches!(&c.body, Body::SetHome { node } if *node == target.url);
-            let last = self.log.reading_order().filter(set).last().cloned();
-            return last.ok_or(Error::Refused("this node is the identity's home already".into()));
+            return Err(Error::Refused("this node is the identity's home already".into()));
         }
-        let old = self.node.clone();
-        // Once before anything is signed, so that a node which can't take it all changes nothing.
-        self.copy_to(&old, &target).await?;
-        self.node = target.clone();
-        let bound = self.bind_tags().await;
-        self.node = old.clone();
-        bound?;
-        let change = Unsigned {
+        self.announce(&self.node.clone(), &target).await?;
+        let set_home = Unsigned {
             identity: Some(self.identity),
-            prev: self.log.heads(),
+            prev: self.log.heads_for(&[self.device.id]),
             time: now(),
             by: Some(self.device.id),
-            body: Body::SetHome { node: new_node.into() },
-        }
-        .sign(&self.device.key);
-        old.post_log(&self.identity, std::slice::from_ref(&change)).await?;
+            body: Body::SetHome { node: target.url.clone() },
+        };
+        self.node.post_log(&self.identity, &[set_home.sign(&self.device.key)]).await?;
         self.refresh().await?;
-        self.finish_move().await?;
-        Ok(change)
+        Ok(self.finish_move().await?.unwrap_or_default())
     }
 
-    /// Whether the home node hasn't been told it is one: a move was interrupted, and nobody can
-    /// write to a journal until `finish_move`.
+    /// Whether a move hasn't finished: the home the log names doesn't have everything yet.
     pub fn moving(&self) -> bool {
         self.moving
     }
 
-    /// Finishes an interrupted move: copies from the home before whatever the new one lacks, and
-    /// only then tells the new one. Does nothing if there is none.
-    pub async fn finish_move(&mut self) -> Result<()> {
+    /// Finishes an interrupted move, from the start. Does nothing if there is none.
+    pub async fn finish_move(&mut self) -> Result<Option<Moved>> {
+        if !self.moving {
+            return Ok(None);
+        }
+        let old = self.log.previous_home().ok_or(Error::NotFound("the home before this one".into()))?;
+        let old = NodeClient::new(&old)?;
+        // What was signed at the old home meanwhile comes along.
+        let changes = old.get_log(&self.identity).await?;
+        self.log = Identity::read(self.identity, self.log.changes().iter().cloned().chain(changes))?;
+        if self.log.home().as_ref() != Some(&self.node.url) {
+            self.refresh().await?;
+            return if self.moving { Err(Error::Refused("the move changed: try again".into())) } else { Ok(None) };
+        }
+        let target = self.node.clone();
+        let arrival = match self.announce(&old, &target).await {
+            // Another device finished it since.
+            Err(Error::Node { status: 409, .. }) => {
+                self.refresh().await?;
+                return Ok(None);
+            }
+            arrival => arrival?,
+        };
+        let moved = self.copy(&old, &target, &arrival).await?;
+        self.bind_tags().await?;
+        Ok(Some(moved))
+    }
+
+    /// Finishes an interrupted move without the home before, if that is gone for good, and all it
+    /// held with it but what clients still have.
+    pub async fn finish_move_without_old_home(&mut self) -> Result<()> {
         if !self.moving {
             return Ok(());
         }
         let target = self.node.clone();
+        let arrival = self.announce_as(Departure::default(), &target).await?;
+        self.settle_move(&target, &arrival, &[], true).await?;
+        self.bind_tags().await
+    }
+
+    /// Ends an interrupted move by making the home before the home again. It still has everything.
+    pub async fn cancel_move(&mut self) -> Result<()> {
+        if !self.moving {
+            return Ok(());
+        }
         let old = self.log.previous_home().ok_or(Error::NotFound("the home before this one".into()))?;
-        self.copy_to(&NodeClient::new(&old)?, &target).await?;
-        self.bind_tags().await?;
-        self.settle_move().await
+        let (old, target) = (NodeClient::new(&old)?, self.node.clone());
+        let back = Unsigned {
+            identity: Some(self.identity),
+            prev: self.log.heads_for(&[self.device.id]),
+            time: now(),
+            by: Some(self.device.id),
+            body: Body::SetHome { node: old.url.clone() },
+        };
+        old.post_log(&self.identity, &[back.sign(&self.device.key)]).await?;
+        let _ = target.delete_arrival(&self.identity, &self.signer()).await;
+        self.node = old;
+        self.refresh().await.map(drop)
     }
 
-    /// Finishes an interrupted move without the home before, if that is gone for good. What it took
-    /// between the first copy and the end is lost.
-    pub async fn finish_move_without_old_home(&mut self) -> Result<()> {
-        if self.moving { self.settle_move().await } else { Ok(()) }
-    }
-
-    async fn settle_move(&mut self) -> Result<()> {
-        let there = Identity::read(self.identity, self.node.get_log(&self.identity).await?)?;
-        let news = self.log.changes().iter().filter(|c| there.change(&c.hash()).is_none());
-        self.node.post_log(&self.identity, &news.cloned().collect::<Vec<_>>()).await?;
-        self.refresh().await?;
-        if self.moving { Err(Error::Refused("the new home didn't take the change log".into())) } else { Ok(()) }
-    }
-
-    /// Copies everything the identity has on one node to another, leaving out what is there.
-    async fn copy_to(&self, old: &NodeClient, target: &NodeClient) -> Result<()> {
+    /// Asks a node whether it takes what another holds. Nothing changes for anyone.
+    async fn announce(&self, old: &NodeClient, target: &NodeClient) -> Result<Arrival> {
         if old.url == target.url {
             return Err(Error::Refused("a node can't be moved to itself".into()));
         }
-        let mut export = old.get_export(&self.identity, &self.signer()).await?;
-        // What makes the new node the home comes last, on its own (`settle_move`): from then on it
-        // refuses journals from elsewhere, and clients write to it.
-        if self.log.home().as_deref() == Some(target.url.as_str()) {
-            let home = self.log.reading_order().filter(|c| matches!(c.body, Body::SetHome { .. })).last();
-            let home = home.map(Change::hash);
-            export.log.retain(|c| Some(c.hash()) != home);
-        }
-        target.post_import(&self.identity, &export, &self.signer()).await?;
-        for app in &export.apps {
-            self.copy_journal(old, target, app).await?;
-        }
-        Ok(())
+        self.announce_as(old.get_departure(&self.identity, &self.signer()).await?, target).await
     }
 
-    /// Copies an app's chunks and journal. The new node puts the journal in place whole, with the
-    /// last portion.
-    async fn copy_journal(&self, old: &NodeClient, target: &NodeClient, app: &str) -> Result<()> {
-        let (at, signer) = (Place { identity: self.identity, app }, self.signer());
-        let there = target.get_chunks(at, &signer).await?;
-        for chunk in old.get_chunks(at, &signer).await? {
-            if !there.contains(&chunk) {
-                let ciphertext = old.get_chunk(at, &chunk.name, &signer).await?;
-                target.put_chunk(at, &chunk.name, ciphertext, chunk.file, &signer).await?;
-            }
+    async fn announce_as(&self, what: Departure, target: &NodeClient) -> Result<Arrival> {
+        let home = self.log.reading_order().filter(|c| self.sets_home(c, target)).last().map(Change::hash);
+        // Without what makes the node the home: that comes last.
+        let home = home.filter(|_| self.log.home().as_ref() == Some(&target.url));
+        let after = |c: &Change| home.is_some_and(|h| c.hash() == h || self.log.is_ancestor(&h, &c.hash()));
+        let log = self.log.changes().iter().filter(|c| !after(c)).cloned().collect();
+        let Departure { size, counter, .. } = what;
+        let arrival = Arrival { id: crypto::random(), size, counter, log, home };
+        target.post_arrival(&self.identity, &arrival, &self.signer()).await?;
+        Ok(arrival)
+    }
+
+    fn sets_home(&self, c: &Change, to: &NodeClient) -> bool {
+        self.log.is_applied(&c.hash()) && matches!(&c.body, Body::SetHome { node } if *node == to.url)
+    }
+
+    async fn settle_move(&mut self, target: &NodeClient, to: &Arrival, parts: &[Hash], without: bool) -> Result<()> {
+        let sent: HashSet<Hash> = to.log.iter().map(Change::hash).collect();
+        let log = self.log.changes().iter().filter(|c| !sent.contains(&c.hash())).cloned().collect();
+        let settle = Settle { parts: parts.len() as u64, digest: moving::digest(parts), without, log };
+        target.post_settle(&self.identity, &to.id, &settle, &self.signer()).await?;
+        self.refresh().await?;
+        if self.moving { Err(Error::Refused("the new home didn't take the move".into())) } else { Ok(()) }
+    }
+
+    /// Copies everything the identity has on one node to another, chunks first. What is damaged
+    /// there, or made up by the node, is left out and counted: it would be no use here either.
+    async fn copy(&mut self, old: &NodeClient, target: &NodeClient, arrival: &Arrival) -> Result<Moved> {
+        let signer = self.signer();
+        let mut moved = Moved::default();
+        let mut here: HashMap<String, HashSet<Hash>> = HashMap::new();
+        for app in old.get_departure(&self.identity, &signer).await?.apps {
+            let chunks = self.copy_chunks(old, target, &app, &mut moved).await?;
+            here.insert(app, chunks);
         }
-        let mut after = 0;
+        let (mut parts, mut after) = (Vec::new(), None);
+        // Apps with a snapshot left out: the next one there is replaces all before it.
+        let mut without = HashSet::new();
         loop {
-            let portion = old.get_portion(at, after, &signer).await?;
-            if !portion.sound(after) {
-                return Err(Error::Damaged(format!("the old home's journal of {app}")));
+            let leaving = old.get_leaving(&self.identity, after.as_deref(), &signer).await?;
+            let mut rows = Vec::with_capacity(leaving.rows.len());
+            for v in leaving.rows {
+                let Some(row) = Row::from_value(&v).ok().filter(|r| r.sound(&self.log, crate::change::now_ms())) else {
+                    moved.damaged += 1;
+                    continue;
+                };
+                match row {
+                    Row::Snapshot(app, s, replaces) => {
+                        if !s.chunks.iter().all(|c| here.get(&app).is_some_and(|h| h.contains(c))) {
+                            moved.damaged += 1;
+                            if replaces {
+                                without.insert(app);
+                            }
+                            continue;
+                        }
+                        let replaces = replaces || without.remove(&app);
+                        rows.push(Row::Snapshot(app, s, replaces).to_value());
+                    }
+                    _ => rows.push(v),
+                }
             }
-            target.post_portion(at, &portion, &signer).await?;
-            if !portion.more {
-                return Ok(());
+            parts.push(target.put_part(&self.identity, &arrival.id, parts.len() as u64, rows, &signer).await?);
+            match leaving.next {
+                Some(next) if after.as_ref() != Some(&next) => after = Some(next),
+                Some(_) => return Err(Error::Damaged("the old home's list doesn't end".into())),
+                None => break,
             }
-            after = portion.cursor;
         }
+        self.settle_move(target, arrival, &parts, false).await?;
+        Ok(moved)
+    }
+
+    /// Copies an app's chunks, and returns those that are at the new home.
+    async fn copy_chunks(
+        &self,
+        old: &NodeClient,
+        target: &NodeClient,
+        app: &str,
+        moved: &mut Moved,
+    ) -> Result<HashSet<Hash>> {
+        let (at, signer) = (Place { identity: self.identity, app }, self.signer());
+        let mut here = target.get_chunks(at, &signer).await?;
+        for chunk in old.get_chunks(at, &signer).await? {
+            if here.contains(&chunk) {
+                continue;
+            }
+            let got = match old.get_chunk(at, &chunk.name, &signer).await {
+                Err(Error::NotFound(_)) => None,
+                got => Some(got?).filter(|c| sha256(c) == chunk.name),
+            };
+            match got {
+                Some(ciphertext) => {
+                    target.put_chunk(at, &chunk.name, ciphertext, chunk.file, &signer).await?;
+                    here.push(chunk);
+                }
+                None if chunk.file => moved.lost_chunks.push((app.into(), chunk.name)),
+                None => {}
+            }
+        }
+        Ok(here.into_iter().map(|c| c.name).collect())
     }
 
     // Contact requests.

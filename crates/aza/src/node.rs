@@ -11,6 +11,8 @@ use crate::journal::{
     self, ChunkInfo, KeepRequest, Outcome, Place, Portion, Rewrite, SnapshotRequest, SyncReply, SyncRequest,
 };
 use crate::message::{InboxItem, KeyPackage};
+#[cfg(feature = "client")]
+use crate::moving::{Arrival, Departure, Leaving, Settle};
 use crate::profile::Profile;
 use crate::record::Record;
 
@@ -220,15 +222,11 @@ pub struct Export {
     pub inbox: Vec<(Inbox, InboxItem)>,
     /// (tag, client key fingerprint, key package)
     pub key_packages: Vec<(Hash, Hash, KeyPackage)>,
-    /// The apps with items or journals, when those are fetched apart (`GET export …?journals=1`).
-    pub apps: Vec<String>,
 }
 
 impl Export {
     pub fn to_value(&self) -> Value {
         let arr = |v: Vec<Value>| Value::Array(v);
-        let apps =
-            (!self.apps.is_empty()).then(|| ("apps", arr(self.apps.iter().map(|a| a.as_str().into()).collect())));
         let fields = [
             ("log", arr(self.log.iter().map(|c| c.to_value().clone()).collect())),
             ("sync", arr(self.sync.iter().map(SyncItem::to_value).collect())),
@@ -272,7 +270,7 @@ impl Export {
                     .collect()),
             ),
         ];
-        Value::map(fields.into_iter().chain(apps))
+        Value::map(fields)
     }
 
     pub fn from_value(v: &Value) -> Result<Export> {
@@ -324,13 +322,6 @@ impl Export {
                     ))
                 })
                 .collect::<Result<_>>()?,
-            apps: match v.get("apps") {
-                None => Vec::new(),
-                Some(a) => a
-                    .as_array()
-                    .and_then(|a| a.iter().map(|a| a.as_text().map(str::to_string)).collect())
-                    .ok_or_else(bad)?,
-            },
         })
     }
 }
@@ -417,18 +408,86 @@ pub fn error_body(message: &str) -> Vec<u8> {
     Value::map([("error", message.into())]).to_bytes()
 }
 
-/// The process's one HTTP client, so connections are reused; every request has a time limit.
+/// The process's one HTTP client, so connections are reused. It has no time limit of its own: a slow
+/// connection may take long, and is given up only once nothing moves (`send`, `next`).
 #[cfg(feature = "client")]
 pub(crate) fn http() -> &'static reqwest::Client {
     static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         let builder = reqwest::Client::builder();
         // In a browser, fetch makes the connections and keeps its own time limits.
         #[cfg(not(target_arch = "wasm32"))]
-        let builder =
-            builder.connect_timeout(std::time::Duration::from_secs(10)).timeout(std::time::Duration::from_secs(60));
+        let builder = builder.connect_timeout(std::time::Duration::from_secs(8));
         builder.build().expect("the TLS backend loads")
     });
     &HTTP
+}
+
+/// How long nothing may move while a request or its answer is on its way, in seconds.
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+const QUIET: std::time::Duration = std::time::Duration::from_secs(64);
+/// How long an answer may take from when the request was handed to the connection, which may still
+/// be sending the last of it.
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+const ANSWER: std::time::Duration = std::time::Duration::from_secs(256);
+/// The size of the pieces a body is handed over in.
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+const PIECE: usize = 1 << 14;
+
+/// Sends a request, giving up once nothing of it moves any more.
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+pub(crate) async fn send(req: reqwest::RequestBuilder, body: Vec<u8>) -> Result<reqwest::Response> {
+    use std::time::Instant;
+    if body.len() <= PIECE {
+        let answer = if body.is_empty() { req } else { req.body(body) }.send();
+        return tokio::time::timeout(QUIET, answer).await.map_err(|_| quiet())?.map_err(Into::into);
+    }
+    // When the connection last took a piece, and whether that was the last one.
+    let taken = std::sync::Arc::new(std::sync::Mutex::new((Instant::now(), false)));
+    let (length, noting) = (body.len(), taken.clone());
+    let pieces = futures_util::stream::unfold((body, 0), move |(body, at)| {
+        let end = (at + PIECE).min(body.len());
+        *noting.lock().unwrap_or_else(|e| e.into_inner()) = (Instant::now(), end == body.len());
+        let piece = (at < end).then(|| body[at..end].to_vec());
+        async move { piece.map(|p| (Ok::<_, std::convert::Infallible>(p), (body, end))) }
+    });
+    let answer = req.header("content-length", length).body(reqwest::Body::wrap_stream(pieces)).send();
+    let mut answer = std::pin::pin!(answer);
+    loop {
+        let (since, last) = *taken.lock().unwrap_or_else(|e| e.into_inner());
+        let left = if last { ANSWER } else { QUIET }.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            return Err(quiet());
+        }
+        if let Ok(answer) = tokio::time::timeout(left, &mut answer).await {
+            return answer.map_err(Into::into);
+        }
+    }
+}
+
+#[cfg(all(feature = "client", target_arch = "wasm32"))]
+pub(crate) async fn send(req: reqwest::RequestBuilder, body: Vec<u8>) -> Result<reqwest::Response> {
+    Ok(if body.is_empty() { req } else { req.body(body) }.send().await?)
+}
+
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+fn quiet() -> Error {
+    Error::Network("the connection went quiet".into())
+}
+
+/// The bytes of an answer, given up once none come any more.
+#[cfg(feature = "client")]
+pub(crate) async fn bytes(resp: reqwest::Response) -> Result<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    return Ok(resp.bytes().await?.to_vec());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut resp = resp;
+        let mut all = Vec::with_capacity(resp.content_length().unwrap_or(0).min(1 << 24) as usize);
+        while let Some(piece) = tokio::time::timeout(QUIET, resp.chunk()).await.map_err(|_| quiet())?? {
+            all.extend_from_slice(&piece);
+        }
+        Ok(all)
+    }
 }
 
 /// An HTTP client for one node.
@@ -448,14 +507,14 @@ impl NodeClient {
         Ok(NodeClient { url: url.to_string(), host: host_of(url)? })
     }
 
-    fn request(
+    async fn request(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Vec<u8>,
         content_type: &str,
         signer: Option<&Signer>,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<reqwest::Response> {
         let full = format!("{API}{path}");
         let mut req = http().request(method.clone(), format!("{}{full}", self.url));
         if let Some(s) = signer {
@@ -466,9 +525,9 @@ impl NodeClient {
             req = req.header(BODY_HEADER, hex(&hash));
         }
         if !body.is_empty() {
-            req = req.header("content-type", content_type).body(body);
+            req = req.header("content-type", content_type);
         }
-        req
+        send(req, body).await
     }
 
     async fn call(
@@ -479,16 +538,16 @@ impl NodeClient {
         signer: Option<&Signer>,
     ) -> Result<Option<Value>> {
         let body = body.map(|b| b.to_bytes()).unwrap_or_default();
-        let resp = self.request(method, &path, body, "application/cbor", signer).send().await?;
+        let resp = self.request(method, &path, body, "application/cbor", signer).await?;
         Self::answer(resp).await
     }
 
     async fn failed(resp: reqwest::Response) -> Error {
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.unwrap_or_default();
-        let message = Value::from_bytes(&bytes)
+        let body = bytes(resp).await.unwrap_or_default();
+        let message = Value::from_bytes(&body)
             .and_then(|v| v.get("error").and_then(Value::as_text).map(str::to_string))
-            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
         Error::Node { status, message }
     }
 
@@ -500,7 +559,7 @@ impl NodeClient {
         if !status.is_success() {
             return Err(Self::failed(resp).await);
         }
-        let bytes = resp.bytes().await?;
+        let bytes = bytes(resp).await?;
         if bytes.is_empty() {
             return Ok(Some(Value::null()));
         }
@@ -561,19 +620,65 @@ impl NodeClient {
         Ok(())
     }
 
-    /// Everything but journals and items, whose apps it lists: `get_portion` has those.
+    // Moving.
+
+    /// What there is to move, or `NoIdentity`.
+    pub async fn get_departure(&self, identity: &Hash, signer: &Signer) -> Result<Departure> {
+        let v = self.get(format!("departures/{}", hex(identity)), Some(signer)).await?;
+        Departure::from_value(&v.ok_or(Error::NoIdentity)?)
+    }
+
+    /// The rows after a place, which is `None` for the first.
+    pub async fn get_leaving(&self, identity: &Hash, after: Option<&str>, signer: &Signer) -> Result<Leaving> {
+        let path = format!("departures/{}/{}", hex(identity), after.unwrap_or("0.0"));
+        Leaving::from_value(&self.get(path, Some(signer)).await?.ok_or(Error::NoIdentity)?)
+    }
+
+    pub async fn post_arrival(&self, identity: &Hash, arrival: &Arrival, signer: &Signer) -> Result<()> {
+        let path = format!("arrivals/{}", hex(identity));
+        self.send(reqwest::Method::POST, path, arrival.to_value(), Some(signer)).await.map(drop)
+    }
+
+    /// Sends part `n` of an arrival, encoded already, and returns its hash.
+    pub async fn put_part(
+        &self,
+        identity: &Hash,
+        arrival: &Hash,
+        n: u64,
+        rows: Vec<Value>,
+        signer: &Signer,
+    ) -> Result<Hash> {
+        let path = format!("arrivals/{}/{}/{n}", hex(identity), hex(arrival));
+        let body = Value::Array(rows);
+        let hash = sha256(&body.to_bytes());
+        self.send(reqwest::Method::PUT, path, body, Some(signer)).await.map(|_| hash)
+    }
+
+    pub async fn post_settle(&self, identity: &Hash, arrival: &Hash, settle: &Settle, signer: &Signer) -> Result<()> {
+        let path = format!("arrivals/{}/{}", hex(identity), hex(arrival));
+        self.send(reqwest::Method::POST, path, settle.to_value(), Some(signer)).await.map(drop)
+    }
+
+    /// Whether a move to this node hasn't ended.
+    pub async fn is_arriving(&self, identity: &Hash) -> Result<bool> {
+        let v = self.get(format!("arrivals/{}", hex(identity)), None).await?;
+        Ok(v.and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    pub async fn delete_arrival(&self, identity: &Hash, signer: &Signer) -> Result<()> {
+        self.delete(format!("arrivals/{}", hex(identity)), signer).await
+    }
+
+    /// Everything a node holds for an identity without journals, in one answer: how aza apps moved
+    /// before those.
     pub async fn get_export(&self, identity: &Hash, signer: &Signer) -> Result<Export> {
-        let v = self
-            .get(format!("export/{}?journals=1", hex(identity)), Some(signer))
-            .await?
-            .ok_or(Error::NotFound("export".into()))?;
-        Export::from_value(&v)
+        let v = self.get(format!("export/{}", hex(identity)), Some(signer)).await?;
+        Export::from_value(&v.ok_or(Error::NotFound("export".into()))?)
     }
 
     pub async fn post_import(&self, identity: &Hash, export: &Export, signer: &Signer) -> Result<()> {
-        let path = format!("import/{}?journals=1", hex(identity));
-        self.send(reqwest::Method::POST, path, export.to_value(), Some(signer)).await?;
-        Ok(())
+        let path = format!("import/{}", hex(identity));
+        self.send(reqwest::Method::POST, path, export.to_value(), Some(signer)).await.map(drop)
     }
 
     // Sync data.
@@ -603,10 +708,7 @@ impl NodeClient {
     /// The answer to a watch, whose body goes on for as long as the watch does.
     pub async fn watch_journal(&self, at: Place<'_>, since: u64, signer: &Signer) -> Result<reqwest::Response> {
         let path = format!("{}/watch?since={since}", Self::journal_path("journal", at));
-        let req = self.request(reqwest::Method::GET, &path, Vec::new(), "", Some(signer));
-        #[cfg(not(target_arch = "wasm32"))]
-        let req = req.timeout(std::time::Duration::from_secs(1 << 30));
-        let resp = req.send().await?;
+        let resp = self.request(reqwest::Method::GET, &path, Vec::new(), "", Some(signer)).await?;
         if resp.status().is_success() { Ok(resp) } else { Err(Self::failed(resp).await) }
     }
 
@@ -636,15 +738,16 @@ impl NodeClient {
         signer: &Signer,
     ) -> Result<()> {
         let path = format!("{}/{}{}", Self::journal_path("chunks", at), hex(name), if file { "?file=1" } else { "" });
-        let req = self.request(reqwest::Method::PUT, &path, ciphertext, "application/octet-stream", Some(signer));
-        Self::answer(req.send().await?).await?.ok_or(Error::NotFound(path)).map(drop)
+        let kind = "application/octet-stream";
+        let resp = self.request(reqwest::Method::PUT, &path, ciphertext, kind, Some(signer)).await?;
+        Self::answer(resp).await?.ok_or(Error::NotFound(path)).map(drop)
     }
 
     pub async fn get_chunk(&self, at: Place<'_>, name: &Hash, signer: &Signer) -> Result<Vec<u8>> {
         let path = format!("{}/{}", Self::journal_path("chunks", at), hex(name));
-        let resp = self.request(reqwest::Method::GET, &path, Vec::new(), "", Some(signer)).send().await?;
+        let resp = self.request(reqwest::Method::GET, &path, Vec::new(), "", Some(signer)).await?;
         match resp.status() {
-            s if s.is_success() => Ok(resp.bytes().await?.into()),
+            s if s.is_success() => bytes(resp).await,
             reqwest::StatusCode::NOT_FOUND => Err(Error::NotFound("chunk".into())),
             _ => Err(Self::failed(resp).await),
         }
@@ -661,16 +764,11 @@ impl NodeClient {
         journal::missing_from(&self.send(reqwest::Method::POST, path, request.to_value(), Some(signer)).await?)
     }
 
-    /// Part of a journal as the node holds it, for moving it or writing it again.
+    /// Part of a journal as the node holds it, for writing it again.
     pub async fn get_portion(&self, at: Place<'_>, since: u64, signer: &Signer) -> Result<Portion> {
         let path = format!("{}?since={since}", Self::journal_path("export", at));
         let v = self.get(path.clone(), Some(signer)).await?;
         Portion::from_value(&v.ok_or(Error::NotFound(path))?)
-    }
-
-    pub async fn post_portion(&self, at: Place<'_>, portion: &Portion, signer: &Signer) -> Result<()> {
-        let path = Self::journal_path("import", at);
-        self.send(reqwest::Method::POST, path, portion.to_value(), Some(signer)).await.map(drop)
     }
 
     pub async fn post_rewrite(&self, at: Place<'_>, rewrite: &Rewrite, signer: &Signer) -> Result<()> {

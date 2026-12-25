@@ -573,7 +573,7 @@ async fn a_thief_s_device_runs_out_of_changes_but_can_still_be_signed_out() {
     let (b, bk) = lab.add(&lab.a.1, lab.a.0, lab.heads().await, "stolen").await;
     let base = lab.heads().await;
     let before = lab.node.get_log(&lab.id).await.unwrap().len();
-    let spam: Vec<Change> = (0..aza::aza_core::admit::ALLOWANCE + 2)
+    let spam: Vec<Change> = (0..aza::aza_core::admit::BY_OWNER + 2)
         .map(|i: u64| {
             let mut client = [0u8; 32];
             client[..8].copy_from_slice(&i.to_be_bytes());
@@ -582,8 +582,9 @@ async fn a_thief_s_device_runs_out_of_changes_but_can_still_be_signed_out() {
         .collect();
     lab.refused(&spam).await;
     let held = lab.node.get_log(&lab.id).await.unwrap().len();
-    assert_eq!(held, before + aza::aza_core::admit::ALLOWANCE as usize, "the node keeps B's allowance and no more");
-    // The thief's allowance is spent, but A's isn't: A signs B out.
+    let room = aza::aza_core::admit::BY_OWNER as usize;
+    assert_eq!(held, before + room, "the node keeps what B has room for and no more");
+    // B's room is spent, but A's isn't: A signs B out.
     lab.post(&[lab.sign(&lab.a.1, lab.a.0, lab.heads().await, Body::SignOut { device: b, endorse: None })]).await;
     assert!(!lab.log().await.is_current(&b));
 }

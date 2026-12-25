@@ -157,19 +157,22 @@ pub async fn client(version: &str, work: &str, state: &Path) {
         return;
     }
     let (phone, mac) = (new_client(state, "phone").journal().unwrap(), new_client(state, "mac").journal().unwrap());
-    let bytes = |p: &Page| {
+    let bytes = |p: &Page, parts: usize| {
         let entry = |e: &aza::journal::Entry| match e {
             aza::journal::Entry::Batch { data, .. } | aza::journal::Entry::Item { data, .. } => data.len(),
             aza::journal::Entry::Unreadable { .. } => panic!("an entry doesn't open"),
         };
-        let parts = p.snapshot.iter().flat_map(|s| &s.parts).map(Vec::len).sum::<usize>();
         parts + p.entries.iter().map(entry).sum::<usize>()
     };
     let read = |journal: aza::journal::Journal| async move {
         let (mut cursor, mut got) = (Cursor::START, 0);
         loop {
             let page = journal.sync(&cursor, None).await.unwrap();
-            got += bytes(&page);
+            let parts = match &page.snapshot {
+                Some(s) => s.parts().await.unwrap().iter().map(Vec::len).sum(),
+                None => 0,
+            };
+            got += bytes(&page, parts);
             cursor = page.cursor;
             if !page.more {
                 return (cursor, got);

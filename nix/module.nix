@@ -27,12 +27,12 @@ in
     };
     maxFiles = lib.mkOption {
       type = lib.types.int;
-      default = 5000000000;
+      default = 4294967296;
       description = "Bytes of files (books, music) the node stores at most, for everyone.";
     };
     fileQuota = lib.mkOption {
       type = lib.types.int;
-      default = 5000000000;
+      default = 2147483648;
       description = "Bytes of files the node stores at most for one account.";
     };
     slice = lib.mkOption {
@@ -47,6 +47,8 @@ in
       after = [ "network-online.target" "time-sync.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      # glibc keeps freed memory for each of many threads otherwise.
+      environment.MALLOC_ARENA_MAX = "2";
       serviceConfig = {
         ExecStart = lib.concatStringsSep " " [
           (lib.getExe cfg.package)

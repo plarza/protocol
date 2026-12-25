@@ -1,16 +1,20 @@
 //! A client's side of its app's journal.
 use super::*;
+use crate::certificate::Certificate;
 use crate::crypto::EncKey;
 use crate::data;
 use crate::identity::Identity;
 use crate::node::{NodeClient, Signer};
 use futures_util::StreamExt;
 use futures_util::stream::{self, TryStreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How many chunks move at once.
 pub(super) const AT_ONCE: usize = 4;
+/// Chunks sent together that took longer than this, in milliseconds, are too many.
+const SLOW: u64 = 4096;
 /// A snapshot whose parts come to less than this holds them itself.
 const INLINE: usize = 1 << 16;
 /// How often one call starts over because the account changed under it.
@@ -21,7 +25,11 @@ pub(crate) struct Shared {
     pub(crate) app: String,
     pub(crate) signer: Signer,
     pub(crate) enc: Option<EncKey>,
+    /// Lets the client in, and is brought again to a node that was put back from an older copy.
+    certificate: Certificate,
     state: Mutex<State>,
+    /// How many chunks to send at once: more while they go fast.
+    width: AtomicUsize,
 }
 
 struct State {
@@ -35,9 +43,15 @@ struct State {
 }
 
 impl Shared {
-    pub(crate) fn new(app: &str, signer: Signer, enc: Option<EncKey>, node: NodeClient) -> Shared {
+    pub(crate) fn new(
+        app: &str,
+        signer: Signer,
+        enc: Option<EncKey>,
+        certificate: Certificate,
+        node: NodeClient,
+    ) -> Shared {
         let state = State { node, log: None, envelopes: None, keys: HashMap::new(), offset: None };
-        Shared { app: app.into(), signer, enc, state: Mutex::new(state) }
+        Shared { app: app.into(), signer, enc, certificate, state: Mutex::new(state), width: AtomicUsize::new(1) }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -67,11 +81,16 @@ impl Shared {
         s.node = node;
     }
 
+    /// Takes in the envelopes a node holds. Any it doesn't, because it was put back from an older
+    /// copy, stay: they are signed, and open what they always did.
     pub(crate) fn set_envelopes(&self, envelopes: Vec<Envelope>) {
         let raw: Vec<Vec<u8>> = envelopes.iter().map(|e| e.to_value().to_bytes()).collect();
         let mut s = self.state();
         s.keys.clear();
-        s.envelopes = Some((envelopes_digest(&raw), envelopes));
+        let known = s.envelopes.take().map(|(_, known)| known).unwrap_or_default();
+        let mut all: Vec<Envelope> = known.into_iter().filter(|e| !raw.contains(&e.to_value().to_bytes())).collect();
+        all.extend(envelopes);
+        s.envelopes = Some((envelopes_digest(&raw), all));
     }
 
     /// Takes in what a node said is new. True if the identity's home is now another node, so the
@@ -249,10 +268,59 @@ pub struct Tail {
     pub bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// What stands in for the start of a journal. Its parts are fetched one at a time, when asked for:
+/// store the page's cursor only once all of them are applied.
+#[derive(Clone)]
 pub struct Snapshot {
-    pub upto: u64,
-    pub parts: Vec<Vec<u8>>,
+    upto: u64,
+    parts: Parts,
+}
+
+#[derive(Clone)]
+enum Parts {
+    Here(Vec<Vec<u8>>),
+    Chunks(Journal, Vec<ChunkRef>),
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Snapshot({} parts up to {})", self.len(), self.upto)
+    }
+}
+
+impl Snapshot {
+    /// The position it covers up to.
+    pub fn upto(&self) -> u64 {
+        self.upto
+    }
+
+    /// How many parts it has.
+    pub fn len(&self) -> usize {
+        match &self.parts {
+            Parts::Here(p) => p.len(),
+            Parts::Chunks(_, c) => c.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// One part. `Damaged` or `NotFound` means a newer snapshot has replaced this one, or the node
+    /// lost it: sync again from the cursor this page was read from.
+    pub async fn part(&self, i: usize) -> Result<Vec<u8>> {
+        match &self.parts {
+            Parts::Here(p) => p.get(i).cloned().ok_or(Error::NotFound("snapshot part".into())),
+            Parts::Chunks(j, c) => j.get_chunk(*c.get(i).ok_or(Error::NotFound("snapshot part".into()))?).await,
+        }
+    }
+
+    /// All of them in order, a few fetched at once. A large snapshot takes that much memory.
+    pub async fn parts(&self) -> Result<Vec<Vec<u8>>> {
+        // Made here, not inside the stream: a closure held across an await isn't `Send` enough.
+        let gets: Vec<_> = (0..self.len()).map(|i| self.part(i)).collect();
+        stream::iter(gets).buffered(AT_ONCE).try_collect().await
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -313,7 +381,35 @@ impl Journal {
     }
 
     async fn ask(&self, node: &NodeClient, request: SyncRequest) -> Result<SyncReply> {
-        node.post_journal(self.place(), &request, &self.shared.signer).await
+        let signer = &self.shared.signer;
+        let refused = match node.post_journal(self.place(), &request, signer).await {
+            Err(e @ Error::Node { status: 401, .. }) => e,
+            answer => return answer,
+        };
+        // It may know neither this client nor the device that approved it: it was put back from a
+        // copy made before.
+        let changes = self.shared.log().map(|l| l.changes().to_vec()).unwrap_or_default();
+        if node.post_log(&signer.identity, &changes).await.is_err()
+            || node.post_certificate(&self.shared.certificate, signer).await.is_err()
+        {
+            return Err(refused);
+        }
+        node.post_journal(self.place(), &request, signer).await
+    }
+
+    /// Sends chunks, as many at once as the connection carries: a slow one would finish none of
+    /// several. Those under way when one fails are finished first, so the next try has less to do.
+    pub(super) async fn send_all<F: Future<Output = Result<()>>>(&self, mut puts: VecDeque<F>) -> Result<()> {
+        let width = &self.shared.width;
+        while !puts.is_empty() {
+            let (n, start) = (width.load(Ordering::Relaxed), local_ms());
+            let now: Vec<F> = puts.drain(..n.min(puts.len())).collect();
+            let done: Vec<Result<()>> = stream::iter(now).buffer_unordered(n).collect().await;
+            let fast = local_ms().saturating_sub(start) < SLOW && done.iter().all(Result::is_ok);
+            width.store(if fast { (2 * n).min(AT_ONCE) } else { 1 }, Ordering::Relaxed);
+            done.into_iter().collect::<Result<()>>()?;
+        }
+        Ok(())
     }
 
     fn request(&self, cursor: &Cursor) -> SyncRequest {
@@ -379,10 +475,9 @@ impl Journal {
                 continue;
             }
             match self.page(cursor, reply).await {
-                // A newer snapshot replaced the one this answer named, or part of it is lost: ask
-                // again, and then for the one before.
+                // Ask for the one before it.
                 Err(Error::Damaged(what)) if !older => {
-                    older = gone.is_some();
+                    older = true;
                     gone = Some(what);
                 }
                 page => return page,
@@ -394,7 +489,7 @@ impl Journal {
     async fn page(&self, cursor: &Cursor, reply: SyncReply) -> Result<Page> {
         let snapshot = match reply.snapshot {
             None => None,
-            Some(s) => Some(self.open_snapshot(s).await?),
+            Some(s) => Some(self.open_snapshot(s)?),
         };
         let rewound = cursor.seq > 0 && reply.rewound;
         let whole = snapshot.is_none() && (cursor.seq == 0 || rewound);
@@ -405,13 +500,18 @@ impl Journal {
             Outcome::Full => Appended::Full,
             Outcome::Position | Outcome::Secret | Outcome::Moved => Appended::Position { last: reply.last },
         });
-        // Every key first: without one, the page fails whole and the cursor stays.
+        // Every key first: without one, the page fails whole and the cursor stays. Unless there is
+        // no such secret: then nobody can read that, and it stops nothing else.
+        let log = self.shared.log().ok_or(Error::NotFound("change log".into()))?;
         let mut keys = HashMap::new();
         for e in &reply.entries {
             let secret = match e {
                 Stored::Batch(_, b) => b.secret,
                 Stored::Item(_, i) => i.secret,
             };
+            if log.secret_check(&secret).is_none() {
+                continue;
+            }
             if let std::collections::hash_map::Entry::Vacant(v) = keys.entry(secret) {
                 v.insert(self.shared.app_key(&secret)?);
             }
@@ -439,27 +539,25 @@ impl Journal {
 
     // Snapshots.
 
-    async fn open_snapshot(&self, s: Sealed) -> Result<Snapshot> {
-        let key = self.shared.app_key(&s.secret)?;
+    fn open_snapshot(&self, s: Sealed) -> Result<Snapshot> {
         let damaged = |what: &str| Error::Damaged(format!("snapshot: {what}"));
+        if self.shared.log().is_none_or(|l| l.secret_check(&s.secret).is_none()) {
+            return Err(damaged("it is under no secret of this account"));
+        }
+        let key = self.shared.app_key(&s.secret)?;
         let contents = s.open(self.place(), &key).ok_or_else(|| damaged("it doesn't decrypt"))?;
         let bad = || damaged("malformed");
         let v = Value::from_bytes(&contents).ok_or_else(bad)?;
         let parts = v.as_array().ok_or_else(bad)?;
         let parts = if s.chunks.is_empty() {
-            parts.iter().map(|p| p.as_bytes().map(<[u8]>::to_vec).ok_or_else(bad)).collect::<Result<_>>()?
+            Parts::Here(parts.iter().map(|p| p.as_bytes().map(<[u8]>::to_vec).ok_or_else(bad)).collect::<Result<_>>()?)
         } else {
             let keys: Vec<Hash> = parts.iter().map(|k| k.as_hash().ok_or_else(bad)).collect::<Result<_>>()?;
             if keys.len() != s.chunks.len() {
                 return Err(bad());
             }
             let chunks = s.chunks.iter().zip(keys).map(|(name, key)| ChunkRef { name: *name, key });
-            // Made here, not inside the stream: a closure held across an await isn't `Send` enough.
-            let gets: Vec<_> = chunks.map(|c| self.get_chunk(c)).collect();
-            stream::iter(gets).buffered(AT_ONCE).try_collect().await.map_err(|e| match e {
-                Error::NotFound(_) | Error::Damaged(_) => damaged("part of it is lost"),
-                e => e,
-            })?
+            Parts::Chunks(self.clone(), chunks.collect())
         };
         Ok(Snapshot { upto: s.upto, parts })
     }
@@ -468,26 +566,51 @@ impl Journal {
     /// `base` is the `base` of the page that ended at `cursor`. Parts the node already holds
     /// aren't sent again.
     pub async fn snapshot(&self, cursor: &Cursor, base: u64, parts: Vec<Vec<u8>>) -> Result<SnapshotOutcome> {
-        if parts.len() > MAX_PARTS || parts.iter().any(|p| p.len() > MAX_PART) {
-            return Err(Error::Refused("a snapshot is at most 4,096 parts of 4 MiB".into()));
+        let count = parts.len();
+        self.snapshot_with(cursor, base, count, move |i| Ok(parts[i].clone())).await
+    }
+
+    /// `snapshot`, with each of `count` parts made when it is needed, so only a few are in memory.
+    /// Each is asked for once, and again if the node lacks it: it must be the same both times.
+    pub async fn snapshot_with(
+        &self,
+        cursor: &Cursor,
+        base: u64,
+        count: usize,
+        part: impl Fn(usize) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Result<SnapshotOutcome> {
+        if count > MAX_PARTS {
+            return Err(Error::Refused("a snapshot is at most 4,096 parts".into()));
         }
-        let parts = Arc::new(parts);
+        let part = Arc::new(move |i| {
+            part(i).and_then(|p| match p.len() > MAX_PART {
+                true => Err(Error::Refused("a snapshot part is at most 4 MiB".into())),
+                false => Ok(p),
+            })
+        });
         for _ in 0..TRIES {
             let (secret, key) = self.current().await?;
-            let small = parts.iter().map(Vec::len).sum::<usize>() < INLINE;
-            let (shared, data, seq) = (self.shared.clone(), parts.clone(), cursor.seq);
-            let sealed = blocking(move || {
+            let (shared, part_of, seq) = (self.shared.clone(), part.clone(), cursor.seq);
+            let sealed = blocking(move || -> Result<Sealed> {
                 let at = Place { identity: shared.signer.identity, app: &shared.app };
-                let (chunks, contents) = if small {
-                    (Vec::new(), data.iter().map(|p| p.clone().into()).collect())
-                } else {
-                    let refs = data.iter().map(|p| seal_chunk(&key, p).0);
-                    refs.map(|c| (c.name, Value::from(c.key))).unzip::<Hash, Value, Vec<_>, Vec<_>>()
+                // Small ones are kept inside, as far as they stay small.
+                let (mut small, mut size, mut refs) = (Vec::new(), 0, Vec::with_capacity(count));
+                for i in 0..count {
+                    let data = part_of(i)?;
+                    refs.push(seal_chunk(&key, &data).0);
+                    size += data.len();
+                    if size < INLINE {
+                        small.push(data);
+                    }
+                }
+                let (chunks, contents): (Vec<Hash>, Vec<Value>) = match size < INLINE {
+                    true => (Vec::new(), small.into_iter().map(Value::from).collect()),
+                    false => refs.into_iter().map(|c| (c.name, Value::from(c.key))).unzip(),
                 };
                 let contents = Value::Array(contents).to_bytes();
-                Sealed::seal(at, shared.signer.by, seq, chunks, secret, &key, &contents)
+                Ok(Sealed::seal(at, shared.signer.by, seq, chunks, secret, &key, &contents))
             })
-            .await;
+            .await?;
             let request = SnapshotRequest { epoch: cursor.epoch, base, snapshot: sealed };
             let node = self.shared.node();
             let mut stored = node.post_snapshot(self.place(), &request, &self.shared.signer).await?;
@@ -495,9 +618,9 @@ impl Journal {
                 && !missing.is_empty()
             {
                 let names = &request.snapshot.chunks;
-                let needed = (0..parts.len()).filter(|&i| missing.contains(&names[i]));
-                let puts: Vec<_> = needed.map(|i| self.put_part(&node, parts.clone(), i, key)).collect();
-                let sent = stream::iter(puts).buffer_unordered(AT_ONCE).try_collect::<()>().await;
+                let needed = (0..count).filter(|&i| missing.contains(&names[i]));
+                let puts: VecDeque<_> = needed.map(|i| self.put_part(&node, part.clone(), i, key)).collect();
+                let sent = self.send_all(puts).await;
                 if moved(&sent) {
                     self.catch_up().await?;
                     continue;
@@ -519,8 +642,14 @@ impl Journal {
         Err(Error::Refused("the account kept changing".into()))
     }
 
-    async fn put_part(&self, node: &NodeClient, parts: Arc<Vec<Vec<u8>>>, i: usize, key: Hash) -> Result<()> {
-        let (chunk, ciphertext) = blocking(move || seal_chunk(&key, &parts[i])).await;
+    async fn put_part(
+        &self,
+        node: &NodeClient,
+        part: Arc<impl Fn(usize) -> Result<Vec<u8>> + Send + Sync + 'static>,
+        i: usize,
+        key: Hash,
+    ) -> Result<()> {
+        let (chunk, ciphertext) = blocking(move || part(i).map(|p| seal_chunk(&key, &p))).await?;
         node.put_chunk(self.place(), &chunk.name, ciphertext, false, &self.shared.signer).await
     }
 
@@ -545,7 +674,7 @@ impl Journal {
     /// identity's home node.
     pub async fn watch(&self, cursor: &Cursor) -> Result<Watch> {
         let response = self.shared.node().watch_journal(self.place(), cursor.seq, &self.shared.signer).await?;
-        Ok(Watch { response, line: Vec::new(), waiting: Default::default() })
+        Ok(Watch { response: listen(response), line: Vec::new(), waiting: Default::default() })
     }
 }
 
@@ -565,9 +694,25 @@ fn open_entry(at: Place, keys: &HashMap<Hash, Hash>, e: Stored) -> Entry {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type Listening = reqwest::Response;
+/// In a browser an answer in progress is only to be had as a stream.
+#[cfg(target_arch = "wasm32")]
+type Listening = stream::LocalBoxStream<'static, reqwest::Result<Vec<u8>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn listen(response: reqwest::Response) -> Listening {
+    response
+}
+
+#[cfg(target_arch = "wasm32")]
+fn listen(response: reqwest::Response) -> Listening {
+    response.bytes_stream().map(|b| b.map(|b| b.to_vec())).boxed_local()
+}
+
 /// An open watch on a journal.
 pub struct Watch {
-    response: reqwest::Response,
+    response: Listening,
     line: Vec<u8>,
     waiting: std::collections::VecDeque<u8>,
 }
@@ -600,14 +745,15 @@ impl Watch {
 
     /// A node says something every `WATCH_BEAT` seconds: past three of those, the connection is
     /// gone.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
-        let bytes = self.response.chunk();
-        #[cfg(not(target_arch = "wasm32"))]
-        let bytes = tokio::time::timeout(std::time::Duration::from_secs(3 * WATCH_BEAT), bytes)
-            .await
-            .map_err(|_| Error::Network("the watch went quiet".into()))?;
-        #[cfg(target_arch = "wasm32")]
-        let bytes = bytes.await;
-        Ok(bytes?.map(|b| b.to_vec()))
+        let beats = std::time::Duration::from_secs(3 * WATCH_BEAT);
+        let bytes = tokio::time::timeout(beats, self.response.chunk()).await;
+        Ok(bytes.map_err(|_| Error::Network("the watch went quiet".into()))??.map(|b| b.to_vec()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.response.next().await.transpose()?.map(|b| b.to_vec()))
     }
 }

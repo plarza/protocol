@@ -114,7 +114,7 @@ impl Journal {
                 let (node, at) = (&node, self.place());
                 async move { node.put_chunk(at, &c.name, ciphertext, true, signer).await }
             });
-            stream::iter(puts.collect::<Vec<_>>()).buffer_unordered(AT_ONCE).try_collect::<()>().await?;
+            self.send_all(puts.collect()).await?;
             if read < AT_ONCE * MAX_PART {
                 return FileRef::new(size, all);
             }

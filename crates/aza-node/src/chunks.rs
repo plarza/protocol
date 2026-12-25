@@ -15,6 +15,11 @@ pub fn has(path: &Path, size: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
+/// Whether a chunk's file is there but holds something else than it is named for.
+pub fn damaged(path: &Path, name: &Hash) -> bool {
+    std::fs::read(path).is_ok_and(|d| aza::crypto::sha256(&d) != *name)
+}
+
 /// Whether it holds exactly these bytes: a damaged one is written again.
 pub fn holds(path: &Path, data: &[u8]) -> bool {
     has(path, data.len() as u64) && std::fs::read(path).is_ok_and(|d| d == data)

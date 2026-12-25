@@ -7,11 +7,12 @@
 mod chunks;
 mod intake;
 mod journal;
+mod moving;
 mod raw;
+mod room;
 pub mod store;
 mod watch;
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -22,15 +23,17 @@ use aza::change::CLOCK_SKEW;
 use aza::change::{Body, Change};
 use aza::crypto::{self, Hash, sha256};
 use aza::data::{Envelope, SyncItem};
-use aza::identity::Identity;
+use aza::identity::{Identity, MAX_PREV};
 use aza::journal::{MOVED, SyncRequest, log_digest};
 use aza::message::{InboxItem, KeyPackage};
 use aza::node::{Auth, Export, Inbox, PairingKeys, TagBinding, decode_name, error_body, parse_hex32};
 use aza::profile::Profile;
 use aza::record::{InclusionProof, Record};
+use intake::Turn;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use store::{Binding, Db, Store};
+use tokio::sync::Semaphore;
 
 pub fn now() -> u64 {
     aza::change::now()
@@ -42,12 +45,34 @@ pub const MAX_INBOX_ITEM: usize = 1 << 20;
 const CACHED_LOGS: usize = 1024;
 /// How many changes those may come to.
 const CACHED_CHANGES: u64 = 1 << 13;
+/// How many bytes of changes.
+const CACHED_BYTES: u64 = 1 << 26;
+/// The longest log read in a turn that others wait for. No real one comes near it.
+const SHORT_LOG: u64 = 1 << 8;
+/// The most new changes read with a log that isn't short; the most of a new log is four times it.
+const MAX_UPLOAD: usize = 1 << 10;
+/// The most bytes in a change, `prev` aside: in a repair or a handoff, and in any other.
+const MAX_LARGE: usize = 1 << 14;
+const MAX_CHANGE: usize = 1 << 13;
+/// The most bytes a hash takes in `prev`.
+const HASH_SIZE: usize = 34;
+/// The most bytes in a log. What a thief can put in it (`aza_core::admit`) is less, and the
+/// master's repairs have as much again.
+const MAX_LOG: u64 = 1 << 25;
+/// An account that holds more is answered in a turn of its own where the answer may be all of it.
+const LARGE_ACCOUNT: u64 = 1 << 22;
+/// The largest body decoded beside others.
+const SMALL_BODY: usize = 1 << 20;
 /// How many certificates it remembers having checked.
 const CACHED_CERTS: usize = 1 << 14;
+/// How often a request is tried again when what it was worked out from changed meanwhile.
+const TRIES: usize = 1 << 3;
 /// How often nonces are saved when nothing else is, in seconds.
 const SAVE_NONCES: u64 = 64;
 /// How many times that it is between looks for chunks nothing needs.
 const SWEEP_EVERY: u64 = 64;
+/// How often the database notes that it is in use, in seconds.
+const ALIVE_EVERY: u64 = 1 << 10;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -97,14 +122,61 @@ pub struct Node {
     certs: Mutex<HashMap<Hash, (Hash, bool)>>,
     nonces: Mutex<Nonces>,
     watches: Arc<watch::Watches>,
-    pools: intake::Pools,
+    room: Arc<room::Room>,
+    turns: Turns,
+}
+
+/// Who may be worked out at once. Turns are held while something is worked out and never while
+/// anyone is waited for, so slow connections hold none.
+struct Turns {
+    read: Arc<Semaphore>,
+    write: Arc<Semaphore>,
+    log: Arc<Semaphore>,
+    whole: Arc<Semaphore>,
+}
+
+impl Default for Turns {
+    fn default() -> Turns {
+        let of = |n| Arc::new(Semaphore::new(n));
+        Turns { read: of(store::READERS), write: of(1), log: of(1), whole: of(1) }
+    }
+}
+
+impl Turns {
+    fn of(&self, turn: Turn) -> Arc<Semaphore> {
+        match turn {
+            Turn::Read => self.read.clone(),
+            Turn::Write => self.write.clone(),
+            Turn::Log => self.log.clone(),
+            Turn::Whole => self.whole.clone(),
+        }
+    }
 }
 
 /// An identity's change log, read.
-struct Held {
+pub(crate) struct Held {
     count: u64,
+    bytes: u64,
     digest: Hash,
     log: Arc<Identity>,
+}
+
+/// What the node keeps of an upload, worked out from a log of `count` changes.
+struct Kept {
+    count: u64,
+    changes: Vec<(Hash, Vec<u8>)>,
+    /// The log with every uploaded change that is signed, unless nothing was new.
+    log: Option<Arc<Identity>>,
+    refused: bool,
+}
+
+impl Kept {
+    fn done(&self) -> R<u64> {
+        if self.refused {
+            return Err(Fail::TooLarge("the node keeps no more of these changes (section 11)".into()));
+        }
+        Ok(self.changes.len() as u64)
+    }
 }
 
 /// The `aza-auth` nonces used lately, which the database keeps too, so a restart doesn't make a
@@ -165,8 +237,10 @@ pub enum Fail {
     Writes,
     /// The identity's home is another node.
     Moved,
-    /// There was no room for it in memory for a while.
+    /// It was let go to make room for others.
     Busy,
+    /// It has to wait for another turn than the one it had.
+    Turn(Turn),
 }
 
 type R<T> = Result<T, Fail>;
@@ -185,6 +259,10 @@ impl From<aza::Error> for Fail {
             e => Fail::Bad(e.to_string()),
         }
     }
+}
+
+fn node_full() -> Fail {
+    Fail::TooLarge("this node is full".into())
 }
 
 fn bad(what: &str) -> Fail {
@@ -229,16 +307,18 @@ struct Req {
     path: String,
     query: HashMap<String, String>,
     auth: Option<String>,
-    body: Bytes,
+    body: room::Taken,
     body_hash: OnceLock<Hash>,
     /// Whether the signature is valid for a key, worked out before the database is held.
     verified: OnceLock<(Vec<u8>, bool)>,
     intake: intake::Intake,
+    /// What it holds in memory, for as long as anything works on it.
+    share: room::Share,
 }
 
 impl Req {
     fn body_hash(&self) -> Hash {
-        *self.body_hash.get_or_init(|| sha256(&self.body))
+        *self.body_hash.get_or_init(|| sha256(self.body.bytes()))
     }
 
     fn since(&self) -> R<u64> {
@@ -255,10 +335,10 @@ impl Req {
     }
 
     fn value(&self) -> R<Value> {
-        if !raw::at_most(&self.body, intake::items(&self.intake, self.is_signed())) {
+        if !raw::at_most(self.body.bytes(), self.intake.max_items) {
             return Err(bad("CBOR body"));
         }
-        Value::from_bytes(&self.body).ok_or_else(|| bad("CBOR body"))
+        Value::from_bytes(self.body.bytes()).ok_or_else(|| bad("CBOR body"))
     }
 
     /// The body as a list of objects.
@@ -297,15 +377,6 @@ fn size(v: &Value) -> u64 {
     v.to_bytes().len() as u64
 }
 
-/// The identity's log, or none yet.
-fn changes_or_none(log: R<Arc<Identity>>) -> R<Vec<Change>> {
-    match log {
-        Ok(log) => Ok(log.changes().to_vec()),
-        Err(Fail::NotFound) => Ok(Vec::new()),
-        Err(e) => Err(e),
-    }
-}
-
 impl Node {
     pub fn new(config: Config) -> Result<Arc<Node>, String> {
         let host = aza::node::host_of(&config.url).map_err(|e| e.to_string())?;
@@ -320,9 +391,11 @@ impl Node {
             certs: Default::default(),
             nonces: Mutex::new(Nonces { used, ..Default::default() }),
             watches: Default::default(),
-            pools: Default::default(),
+            room: Default::default(),
+            turns: Default::default(),
         };
         chunks::sweep(&node.store.files);
+        node.stay_alive();
         Ok(Arc::new(node))
     }
 
@@ -353,18 +426,33 @@ impl Node {
         {
             return Ok(held.clone());
         }
-        let log = Arc::new(Identity::read(*id, parse_all(s.changes(id)?, Change::from_value))?);
-        let held = Arc::new(Held { count, digest: log_digest(log.changes()), log });
+        if let Some(held) = s.brought.borrow().as_ref().filter(|h| h.log.id == *id && h.count == count) {
+            return Ok(held.clone());
+        }
+        // A long one isn't read in a turn that others wait for.
+        if count > SHORT_LOG && !s.long.get() {
+            return Err(Fail::Turn(Turn::Log));
+        }
+        let rows = s.changes(id)?;
+        let bytes = rows.iter().map(|r| r.len() as u64).sum();
+        // Every change was checked before it was stored.
+        let known = parse_all(rows, Change::from_value);
+        let log = Arc::new(Identity::read_known(*id, known, Vec::new(), aza::work::MIN_WORK)?);
+        let held = Arc::new(Held { count, bytes, digest: log_digest(log.changes()), log });
         let mut logs = self.logs.lock().unwrap();
         logs.remove(id);
-        while (logs.len() >= CACHED_LOGS || logs.values().map(|h| h.count).sum::<u64>() + count > CACHED_CHANGES)
-            && let Some(old) = logs.keys().next().copied()
-        {
+        let fits = |logs: &HashMap<Hash, Arc<Held>>| {
+            let (changes, all) = logs.values().fold((count, bytes), |(c, b), h| (c + h.count, b + h.bytes));
+            logs.len() < CACHED_LOGS && changes <= CACHED_CHANGES && all <= CACHED_BYTES
+        };
+        while !fits(&logs) {
+            // The longest first, so that nobody's long ones push out everyone's short ones.
+            let Some(old) = logs.iter().max_by_key(|(_, h)| h.count.max(h.bytes >> 10)).map(|(id, _)| *id) else {
+                return Ok(held);
+            };
             logs.remove(&old);
         }
-        if count <= CACHED_CHANGES {
-            logs.insert(*id, held.clone());
-        }
+        logs.insert(*id, held.clone());
         Ok(held)
     }
 
@@ -387,12 +475,12 @@ impl Node {
 
     /// Works out whether a request's signature is valid, so that nothing waits for it. Which key
     /// must have signed is settled for good by the ID the header names: both kinds are hashes.
-    fn verify_early(&self, req: &Req) {
-        let Some(a) = req.auth.as_deref().and_then(|h| Auth::parse(h).ok()) else { return };
-        if a.time.abs_diff(now()) > CLOCK_SKEW {
-            return;
+    fn verify_early(&self, req: &Req, turn: Turn) -> R<()> {
+        let Some(a) = req.auth.as_deref().and_then(|h| Auth::parse(h).ok()) else { return Ok(()) };
+        if req.verified.get().is_some() || a.time.abs_diff(now()) > CLOCK_SKEW {
+            return Ok(());
         }
-        let key = self.reading(|s| {
+        let key = self.reading(turn, |s| {
             let identity = self.identity(s, &a.identity)?;
             if let Some(device) = identity.device(&a.by) {
                 return Ok(device.key);
@@ -400,9 +488,15 @@ impl Node {
             let certs = parse_all(s.certificates_of(&identity.id, &a.by)?, Certificate::from_value);
             certs.into_iter().next().map(|c| c.client).ok_or(Fail::NotFound)
         });
-        if let Ok(key) = key {
-            let ok = a.verify(&key, &self.host, req.method.as_str(), &req.path, req.body_hash());
-            let _ = req.verified.set((key, ok));
+        match key {
+            Ok(key) => {
+                let ok = a.verify(&key, &self.host, req.method.as_str(), &req.path, req.body_hash());
+                let _ = req.verified.set((key, ok));
+                Ok(())
+            }
+            Err(Fail::Turn(turn)) => Err(Fail::Turn(turn)),
+            // Said again, with everything else there is to say, by `authenticate`.
+            Err(_) => Ok(()),
         }
     }
 
@@ -504,7 +598,29 @@ impl Node {
         if !aza::aza_core::access::allowed(&request, &who) {
             return Err(forbidden("whoever signed this request may not make it (section 11.1)"));
         }
+        self.belongs(s, &request, identity, Some(&p))?;
         Ok(p)
+    }
+
+    /// Refuses what doesn't belong on a node that isn't the identity's home. One that was says so
+    /// to everyone who writes, so that what moves is all there is; one that isn't yet, to its
+    /// clients and strangers in all things.
+    fn belongs(&self, s: &Db, request: &Request, identity: &Identity, p: Option<&Principal>) -> R<()> {
+        let reads = matches!(
+            request,
+            Request::GetSync | Request::GetEnvelopes | Request::GetInbox | Request::GetExport | Request::ReadJournal
+        );
+        // A device brings an identity here; what a journal takes is for its own handlers.
+        let moves =
+            matches!(request, Request::MoveJournal | Request::PostImport | Request::PutTag | Request::WriteJournal);
+        let journal = matches!(request, Request::WriteJournal);
+        let device = matches!(p, Some(Principal::Device { .. }));
+        let refused = if s.arrival(&identity.id)?.is_some() {
+            !device && !journal
+        } else {
+            !reads && !(moves && (device || journal)) && self.away(s, identity)?
+        };
+        if refused { Err(Fail::Moved) } else { Ok(()) }
     }
 
     /// `permit` for requests where only the identity's own devices and the request kind matter.
@@ -521,8 +637,9 @@ impl Node {
     }
 
     /// Runs `f` where it can only read, beside whatever else is running.
-    fn reading<T>(&self, f: impl FnOnce(&Db) -> R<T>) -> R<T> {
+    fn reading<T>(&self, turn: Turn, f: impl FnOnce(&Db) -> R<T>) -> R<T> {
         let s = self.store.reader();
+        s.long.set(matches!(turn, Turn::Log | Turn::Whole));
         s.begin_read()?;
         let result = f(&s);
         s.commit()?;
@@ -533,7 +650,13 @@ impl Node {
     /// keeps what it wrote (a log upload keeps the changes the node may keep); only a storage
     /// failure, or a handler that says so, undoes it.
     fn writing<T>(&self, f: impl FnOnce(&Db) -> R<T>) -> R<T> {
+        self.writing_with(None, f)
+    }
+
+    /// The same, with a log that was read before: here a long one never is.
+    fn writing_with<T>(&self, log: Option<Arc<Held>>, f: impl FnOnce(&Db) -> R<T>) -> R<T> {
         let s = self.store.writer();
+        *s.brought.borrow_mut() = log;
         s.begin()?;
         let unsaved = std::mem::take(&mut self.nonces().unsaved);
         let result = f(&s).and_then(|done| self.save_nonces(&s, &unsaved).map(|()| done));
@@ -584,8 +707,8 @@ impl Node {
 
     /// Lets a request in before its body is read: its header is signed, now, by a device or client
     /// the node knows, over the hash the request says its body has.
-    fn admit(&self, req: &Req) -> R<()> {
-        self.verify_early(req);
+    fn admit(&self, req: &Req, turn: Turn) -> R<()> {
+        self.verify_early(req, turn)?;
         if req.is_signed() {
             return Ok(());
         }
@@ -593,31 +716,67 @@ impl Node {
         Err(Fail::Unauthorized(missing.into()))
     }
 
-    fn dispatch(&self, req: Req) -> R<Reply> {
+    /// Answers a request, or fails with the turn it needs instead before it did anything.
+    fn dispatch(&self, req: &Req, turn: Turn) -> R<Reply> {
         let segs: Vec<&str> = req.segs.iter().map(String::as_str).collect();
         // Before the database is held, and before the body is decoded.
-        if req.verified.get().is_none() {
-            self.verify_early(&req);
+        self.verify_early(req, turn)?;
+        if req.is_signed() {
+            req.share.sign();
         }
         let journal = match (&req.method, segs.as_slice()) {
             (&Method::PUT, ["chunks", id, app, name]) => {
-                return self.put_chunk(&hex_seg(id)?, &app_seg(app)?, &hex_seg(name)?, &req);
+                return self.put_chunk(&hex_seg(id)?, &app_seg(app)?, &hex_seg(name)?, req, turn);
+            }
+            (&Method::POST, ["log", id]) => return self.post_log(&hex_seg(id)?, req, turn),
+            (&Method::POST, ["import", id]) => return self.post_import(&hex_seg(id)?, req, turn),
+            (&Method::POST, ["arrivals", id]) => return self.post_arrival(&hex_seg(id)?, req, turn),
+            (&Method::PUT, ["arrivals", id, arrival, n]) => {
+                let n = n.parse().map_err(|_| bad("part"))?;
+                return self.put_part(&hex_seg(id)?, &hex_seg(arrival)?, n, req, turn);
+            }
+            (&Method::POST, ["arrivals", id, arrival]) => {
+                return self.post_settle(&hex_seg(id)?, &hex_seg(arrival)?, req, turn);
             }
             (&Method::POST, ["journal", _, _]) => Some(parsed(SyncRequest::from_value(&req.value()?))?),
             _ => None,
         };
         let reads = match &journal {
             Some(sync) => sync.append.is_none(),
-            // Handing out a key package removes it.
-            None => req.method == Method::GET && segs[0] != "keypackages",
+            None => req.intake.turn == Turn::Read,
         };
         if reads {
-            match self.reading(|s| self.route(s, &req, journal.as_ref())) {
+            let read = self.reading(turn, |s| {
+                if turn != Turn::Whole && self.answers_much(s, &segs)? {
+                    return Err(Fail::Turn(Turn::Whole));
+                }
+                self.route(s, req, journal.as_ref())
+            });
+            match read {
                 Err(Fail::Writes) => {}
                 result => return result,
             }
         }
-        self.writing(|s| self.route(s, &req, journal.as_ref()))
+        let id = segs.get(1).and_then(|id| parse_hex32(id));
+        self.writing_with(self.bring(id, turn), |s| self.route(s, req, journal.as_ref()))
+    }
+
+    /// An identity's log for a transaction that writes, if this is the turn to read long ones.
+    fn bring(&self, id: Option<Hash>, turn: Turn) -> Option<Arc<Held>> {
+        let id = id.filter(|_| matches!(turn, Turn::Log | Turn::Whole))?;
+        self.reading(turn, |s| self.held(s, &id)).ok()
+    }
+
+    /// Whether the answer to a request may come to many megabytes.
+    fn answers_much(&self, s: &Db, segs: &[&str]) -> R<bool> {
+        let id = segs.get(1).and_then(|id| parse_hex32(id));
+        Ok(match (segs, id) {
+            (["log", ..], Some(id)) => s.log_size(&id)? > LARGE_ACCOUNT,
+            (["inbox", ..], Some(id)) => s.inbox_usage(&id)? > LARGE_ACCOUNT,
+            (["sync" | "records", ..], Some(id)) => s.usage(&id)? > LARGE_ACCOUNT,
+            (["export", _], Some(id)) => s.usage(&id)? + s.inbox_usage(&id)? + s.log_size(&id)? > LARGE_ACCOUNT,
+            _ => false,
+        })
     }
 
     fn route(&self, s: &Db, req: &Req, journal: Option<&SyncRequest>) -> R<Reply> {
@@ -625,13 +784,11 @@ impl Node {
         if let (Some(sync), ["journal", id, app]) = (journal, segs.as_slice()) {
             return self.sync_journal(s, &hex_seg(id)?, &app_seg(app)?, req, sync);
         }
-        let to_held_log = matches!((&req.method, segs.as_slice()), (&Method::POST, ["log", id])
-            if parse_hex32(id).is_some_and(|id| s.change_count(&id).is_ok_and(|n| n > 0)));
         // These look for room themselves, or make it.
-        let makes_room = matches!(segs.first(), Some(&("chunks" | "snapshots")));
-        let stores = matches!(req.method, Method::POST | Method::PUT) && !to_held_log && !makes_room;
+        let makes_room = matches!(segs.first(), Some(&("chunks" | "snapshots" | "rewrite")));
+        let stores = matches!(req.method, Method::POST | Method::PUT) && !makes_room;
         if stores && self.full(s)? {
-            return Err(Fail::TooLarge("this node is full".into()));
+            return Err(node_full());
         }
         match (req.method.clone(), segs.as_slice()) {
             (Method::GET, ["log", id]) => {
@@ -644,14 +801,12 @@ impl Node {
                 let rows = s.changes(&id)?;
                 if rows.is_empty() { Err(Fail::NotFound) } else { Ok(values(rows)) }
             }
-            (Method::POST, ["log", id]) => {
-                let changes = req.list("change list", |c| Change::from_value(c.clone()))?;
-                Ok(Value::map([("stored", self.store_changes(s, &hex_seg(id)?, changes)?.into())]).into())
-            }
             (Method::GET, ["export", id]) => self.get_export(s, &hex_seg(id)?, req),
-            (Method::POST, ["import", id]) => self.post_import(s, &hex_seg(id)?, req),
+            (Method::GET, ["departures", id]) => self.get_departure(s, &hex_seg(id)?, req),
+            (Method::GET, ["departures", id, after]) => self.get_leaving(s, &hex_seg(id)?, after, req),
+            (Method::GET, ["arrivals", id]) => Ok(Value::from(s.arrival(&hex_seg(id)?)?.is_some()).into()),
+            (Method::DELETE, ["arrivals", id]) => self.delete_arrival(s, &hex_seg(id)?, req),
             (Method::GET, ["export", id, app]) => self.get_portion(s, &hex_seg(id)?, &app_seg(app)?, req),
-            (Method::POST, ["import", id, app]) => self.post_portion(s, &hex_seg(id)?, &app_seg(app)?, req),
             (Method::POST, ["rewrite", id, app]) => self.post_rewrite(s, &hex_seg(id)?, &app_seg(app)?, req),
             (Method::POST, ["snapshots", id, app]) => self.post_snapshot(s, &hex_seg(id)?, &app_seg(app)?, req),
             (Method::GET, ["chunks", id, app]) => self.get_chunks(s, &hex_seg(id)?, &app_seg(app)?, req),
@@ -780,18 +935,60 @@ impl Node {
     // Change logs.
 
     /// Keeps the uploaded changes with valid signatures; a new identity's work must meet the
-    /// admission price.
-    fn store_changes(&self, s: &Db, id: &Hash, uploaded: Vec<Change>) -> R<u64> {
-        let existing = changes_or_none(self.identity(s, id))?;
-        let min = if existing.is_empty() { self.config.min_work } else { aza::work::MIN_WORK };
-        let held: HashSet<Hash> = existing.iter().map(Change::hash).collect();
-        let mut all = existing;
-        all.extend(uploaded.iter().cloned());
-        let log = Identity::read_with_work(*id, all, min)
+    /// admission price. Logs are read, and signatures checked, before the database is held.
+    fn post_log(&self, id: &Hash, req: &Req, turn: Turn) -> R<Reply> {
+        if turn == Turn::Read && req.body.len() > SMALL_BODY {
+            return Err(Fail::Turn(Turn::Log));
+        }
+        if self.reading(turn, |s| Ok(s.change_count(id)? == 0 && self.full(s)?))? {
+            return Err(node_full());
+        }
+        let uploaded = req.list("change list", |c| Change::from_value(c.clone()))?;
+        for _ in 0..TRIES {
+            let kept = self.kept_of(id, &uploaded, turn)?;
+            let stored = self.writing(|s| self.store_kept(s, id, &kept))?;
+            if stored {
+                return kept.done().map(|n| Value::map([("stored", n.into())]).into());
+            }
+        }
+        Err(Fail::Busy)
+    }
+
+    /// Which of the uploaded changes the node keeps, with the log as it was.
+    fn kept_of(&self, id: &Hash, uploaded: &[Change], turn: Turn) -> R<Kept> {
+        let (held, count, bytes, news) = self.reading(turn, |s| {
+            let count = s.change_count(id)?;
+            let mut news = Vec::new();
+            for c in uploaded {
+                let hash = c.hash();
+                if !s.has_change(id, &hash)? {
+                    news.push((hash, c));
+                }
+            }
+            // Nothing new needs no reading.
+            if count > 0 && news.is_empty() {
+                return Ok((None, count, 0, news));
+            }
+            if turn == Turn::Read && count + news.len() as u64 > SHORT_LOG {
+                return Err(Fail::Turn(Turn::Log));
+            }
+            let held = if count == 0 { None } else { Some(self.held(s, id)?.log.clone()) };
+            Ok((held, count, s.log_size(id)?, news))
+        })?;
+        if news.is_empty() && count > 0 {
+            return Ok(Kept { count, changes: Vec::new(), log: None, refused: false });
+        }
+        if news.len() > MAX_UPLOAD && count as usize + news.len() > 4 * MAX_UPLOAD {
+            return Err(Fail::TooLarge("too many changes at once".into()));
+        }
+        let min = if count == 0 { self.config.min_work } else { aza::work::MIN_WORK };
+        let existing = held.map(|l| l.changes().to_vec()).unwrap_or_default();
+        let before: HashSet<Hash> = existing.iter().map(Change::hash).collect();
+        let log = Identity::read_known(*id, existing, news.iter().map(|(_, c)| (*c).clone()), min)
             .map_err(|_| forbidden("no valid genesis change, or too little work"))?;
         let mut fresh = HashSet::new();
-        for c in &uploaded {
-            if held.contains(&c.hash()) || log.change(&c.hash()).is_none() {
+        for (hash, c) in news {
+            if before.contains(&hash) || log.change(&hash).is_none() {
                 continue;
             }
             let key = match c.own_signer() {
@@ -799,34 +996,55 @@ impl Node {
                 None => c.by.and_then(|b| log.device_key_any(&b).map(<[u8]>::to_vec)),
             };
             if key.is_some_and(|k| c.verify_with(&k)) {
-                fresh.insert(c.hash());
+                fresh.insert(hash);
             }
         }
-        // The node limits a log only as section 11 allows: per signing device.
-        let kept: HashSet<Hash> = log.admit(&held, &fresh).into_iter().collect();
+        // The node limits a log only as section 11 allows.
+        let admitted: HashSet<Hash> = log.admit(&before, &fresh).into_iter().collect();
+        let (mut changes, mut total) = (Vec::new(), bytes);
         // The copy the reading keeps, whose signature is valid.
-        for c in log.changes().iter().filter(|c| kept.contains(&c.hash())) {
-            s.add_change(id, &c.hash(), &c.to_bytes())?;
+        for c in log.changes().iter().filter(|c| admitted.contains(&c.hash())) {
+            let (hash, data) = (c.hash(), c.to_bytes());
+            let repair = log.is_repair(&hash);
+            let size = data.len() as u64;
+            // A handoff holds two devices' keys. Only who has a next key signs one that counts.
+            let large = repair || matches!(c.body, Body::SetMaster { .. });
+            let most = if large { MAX_LARGE } else { MAX_CHANGE };
+            let all = if repair { 2 * MAX_LOG } else { MAX_LOG };
+            if data.len() > most + HASH_SIZE * c.prev.len() || !repair && c.prev.len() > MAX_PREV || total + size > all
+            {
+                continue;
+            }
+            total += size;
+            changes.push((hash, data));
         }
-        if kept.len() < fresh.len() {
-            return Err(Fail::TooLarge("the node keeps no more of these changes (section 11)".into()));
+        Ok(Kept { count, refused: changes.len() < fresh.len(), changes, log: Some(Arc::new(log)) })
+    }
+
+    /// Stores them, unless the log changed since.
+    fn store_kept(&self, s: &Db, id: &Hash, kept: &Kept) -> R<bool> {
+        if s.change_count(id)? != kept.count {
+            return Ok(false);
         }
-        Ok(kept.len() as u64)
+        if kept.count == 0 && self.full(s)? {
+            return Err(node_full());
+        }
+        for (hash, data) in &kept.changes {
+            s.add_change(id, hash, data)?;
+        }
+        Ok(true)
     }
 
     fn get_export(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
         self.permit(s, Request::GetExport, req, &identity, Scope::default())?;
-        // Journals are fetched apart. An aza app that doesn't know them would leave them behind.
-        let apart = req.query.contains_key("journals");
-        if !apart && s.has_journals(id)? {
+        // An aza app that doesn't know journals would leave them behind.
+        if s.has_journals(id)? {
             return Err(Fail::Conflict("this identity has journals: update the aza app to move it".into()));
         }
-        let (apps, sync) = if apart { (s.apps(id)?, Vec::new()) } else { (Vec::new(), s.all("sync", id)?) };
         let export = Export {
-            apps,
             log: identity.changes().to_vec(),
-            sync: parse_all(sync, |v| SyncItem::from_value(&v)),
+            sync: parse_all(s.all("sync", id)?, |v| SyncItem::from_value(&v)),
             envelopes: parse_all(s.all("envelopes", id)?, Envelope::from_value),
             certificates: parse_all(s.all("certificates", id)?, Certificate::from_value),
             profiles: parse_all(s.all("profiles", id)?, Profile::from_value),
@@ -859,14 +1077,37 @@ impl Node {
     /// Stores an export from another node. Permission is judged with the log inside it; sync
     /// data, blobs, tag bindings, registrations, inbox items and key packages are kept as they
     /// were, without the usual version and client checks.
-    fn post_import(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
+    fn post_import(&self, id: &Hash, req: &Req, turn: Turn) -> R<Reply> {
+        if self.reading(turn, |s| self.full(s))? {
+            return Err(node_full());
+        }
         let export = parsed(Export::from_value(&req.value()?))?;
-        let mut all = changes_or_none(self.identity(s, id))?;
-        all.extend(export.log.iter().cloned());
-        let log = Identity::read_with_work(*id, all, self.config.min_work)?;
-        self.permit(s, Request::PostImport, req, &log, Scope::default())?;
-        self.store_changes(s, id, export.log.clone())?;
-        let log = self.identity(s, id)?;
+        if turn != Turn::Log && export.log.len() as u64 > SHORT_LOG {
+            return Err(Fail::Turn(Turn::Log));
+        }
+        for _ in 0..TRIES {
+            let kept = self.kept_of(id, &export.log, turn)?;
+            let log = match &kept.log {
+                Some(log) => log.clone(),
+                None => self.reading(turn, |s| self.identity(s, id))?,
+            };
+            let stored = self.writing(|s| {
+                if s.change_count(id)? != kept.count {
+                    return Ok(false);
+                }
+                self.permit(s, Request::PostImport, req, &log, Scope::default())?;
+                self.store_kept(s, id, &kept)?;
+                kept.done()?;
+                self.store_import(s, id, &export, &log).map(|()| true)
+            })?;
+            if stored {
+                return Ok(Value::null().into());
+            }
+        }
+        Err(Fail::Busy)
+    }
+
+    fn store_import(&self, s: &Db, id: &Hash, export: &Export, log: &Identity) -> R<()> {
         let adding = export.sync.iter().map(|i| size(&i.to_value())).sum::<u64>()
             + export.envelopes.iter().map(|e| size(e.to_value())).sum::<u64>()
             + export.certificates.iter().map(|c| size(c.to_value())).sum::<u64>()
@@ -879,16 +1120,16 @@ impl Node {
         for item in export.sync.iter().filter(|i| i.identity == *id) {
             s.put_sync(id, &item.app, &item.name, item.version, &item.secret, &item.to_value().to_bytes())?;
         }
-        for e in export.envelopes.iter().filter(|e| e.signature_valid(&log)) {
+        for e in export.envelopes.iter().filter(|e| e.signature_valid(log)) {
             s.add_envelope(id, &e.holder, &e.to_value().to_bytes())?;
         }
-        for c in export.certificates.iter().filter(|c| c.signed_by_device_key(&log)) {
+        for c in export.certificates.iter().filter(|c| c.signed_by_device_key(log)) {
             s.add_certificate(id, &c.client_fp(), &c.to_bytes())?;
         }
-        for p in export.profiles.iter().filter(|p| p.signature_valid(&log)) {
+        for p in export.profiles.iter().filter(|p| p.signature_valid(log)) {
             s.put_profile(id, &p.by, &p.to_value().to_bytes())?;
         }
-        for r in export.records.iter().filter(|r| r.authentic(&log)) {
+        for r in export.records.iter().filter(|r| r.authentic(log)) {
             s.put_record(id, &r.app, &r.name, r.version, &r.to_value().to_bytes())?;
         }
         for (h, d) in export.blobs.iter().filter(|(h, d)| sha256(d) == *h) {
@@ -900,21 +1141,13 @@ impl Node {
         for (tag, c) in &export.registrations {
             s.put_registration(id, tag, &c.client_fp(), &c.to_bytes())?;
         }
-        // An import that is part of a move may come twice, whole.
-        let again = req.query.contains_key("journals");
         for (inbox, item) in &export.inbox {
-            if again && s.has_inbox(id, &inbox.segment(), &item.to, &item.hash())? {
-                continue;
-            }
             s.add_inbox(id, &inbox.segment(), &item.to, &item.hash(), &item.to_value().to_bytes())?;
         }
         for (tag, client, k) in &export.key_packages {
-            if again && s.has_key_package(id, tag, client, &k.to_value().to_bytes())? {
-                continue;
-            }
             s.add_key_package(id, tag, client, &k.to_value().to_bytes())?;
         }
-        Ok(Value::null().into())
+        Ok(())
     }
 
     fn put_sync(&self, s: &Db, id: &Hash, app: &str, name: &str, req: &Req) -> R<Reply> {
@@ -941,7 +1174,7 @@ impl Node {
         }
         let data = item.to_value().to_bytes();
         self.check_quota(s, id, stored.map_or(0, |(_, d)| d.len() as u64), data.len() as u64)?;
-        s.put_sync(id, app, &name, item.version, &item.secret, &data)?;
+        s.allowing_items(|| s.put_sync(id, app, &name, item.version, &item.secret, &data))?;
         Ok(Value::null().into())
     }
 
@@ -950,6 +1183,9 @@ impl Node {
         let cert = parsed(Certificate::from_value(req.value()?))?;
         self.authenticate(s, req, &identity, Some(&cert.client), false)?;
         cert.check(&identity)?;
+        if self.away(s, &identity)? {
+            return Err(Fail::Moved);
+        }
         let data = cert.to_bytes();
         self.check_quota(s, id, 0, data.len() as u64)?;
         s.add_certificate(id, &cert.client_fp(), &data)?;
@@ -1022,6 +1258,9 @@ impl Node {
 
     fn post_inbox(&self, s: &Db, id: &Hash, inbox: &str, req: &Req) -> R<Reply> {
         let identity = self.identity(s, id)?;
+        if self.away(s, &identity)? {
+            return Err(Fail::Moved);
+        }
         let inbox = Inbox::parse(inbox).ok_or_else(|| bad("inbox"))?;
         let item = parsed(InboxItem::from_value(&req.value()?))?;
         match inbox {
@@ -1202,7 +1441,9 @@ fn encode(result: R<Reply>) -> (StatusCode, &'static str, Vec<u8>) {
                     (StatusCode::from_u16(MOVED).expect("a status"), "the identity's home is another node".into())
                 }
                 Fail::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy: try again".into()),
-                Fail::Undo(_) | Fail::Writes => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),
+                Fail::Undo(_) | Fail::Writes | Fail::Turn(_) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+                }
             };
             (status, error_body(&msg))
         }
@@ -1228,11 +1469,12 @@ async fn handle(State(node): State<Arc<Node>>, request: axum::extract::Request) 
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         auth: header("aza-auth").map(str::to_string),
-        body: Bytes::new(),
+        body: Default::default(),
         body_hash: OnceLock::new(),
         verified: OnceLock::new(),
         method: parts.method.clone(),
         segs,
+        share: node.room.share(false),
     };
     if let (&Method::GET, ["journal", _, _, "watch"]) =
         (&req.method, req.segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice())
@@ -1247,6 +1489,35 @@ async fn handle(State(node): State<Arc<Node>>, request: axum::extract::Request) 
     }
 }
 
+/// Works on a request when it is its turn, and in another where it turns out to need that. Its
+/// share goes with the work, which goes on if nobody waits for the answer any more.
+async fn work<T: Send + 'static>(
+    node: &Arc<Node>,
+    mut req: Req,
+    f: impl Fn(&Node, &Req, Turn) -> R<T> + Copy + Send + 'static,
+) -> R<(R<T>, Req)> {
+    let mut turn = req.intake.turn;
+    for _ in 0..TRIES {
+        let permit = tokio::select! {
+            permit = node.turns.of(turn).acquire_owned() => permit.map_err(|e| Fail::Internal(e.to_string()))?,
+            () = req.share.gone() => return Err(Fail::Busy),
+        };
+        let at = node.clone();
+        let worked = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            (f(&at, &req, turn), req)
+        });
+        let (result, back) = worked.await.map_err(|e| Fail::Internal(e.to_string()))?;
+        req = back;
+        req.body.part();
+        match result {
+            Err(Fail::Turn(next)) => turn = next,
+            result => return Ok((result, req)),
+        }
+    }
+    Err(Fail::Busy)
+}
+
 /// Takes in a request's body, no more of it than whoever sends it has earned, and answers.
 async fn answer(
     node: Arc<Node>,
@@ -1255,7 +1526,6 @@ async fn answer(
     size: Option<usize>,
     body: axum::body::Body,
 ) -> R<Response> {
-    let failed = |e: tokio::task::JoinError| Fail::Internal(e.to_string());
     let too_large = || Fail::TooLarge("the request is too large".into());
     let max = req.intake.max_body;
     if size.is_some_and(|s| s > max) {
@@ -1263,80 +1533,65 @@ async fn answer(
     }
     if let Some(hash) = named {
         let _ = req.body_hash.set(hash);
-        let at = node.clone();
-        let (admitted, back) = tokio::task::spawn_blocking(move || (at.admit(&req), req)).await.map_err(failed)?;
+        let (admitted, back) = work(&node, req, Node::admit).await?;
         req = back;
         if req.intake.signed {
             admitted?;
         }
+        if req.is_signed() {
+            req.share.sign();
+        }
     } else if req.intake.signed {
         return Err(Fail::Unauthorized("aza-auth and aza-body headers required".into()));
     }
-    let (body, room) = {
-        let room = node.pools.body(req.is_signed(), size.unwrap_or(max)).await.ok_or(Fail::Busy)?;
-        // A body with neither length nor hash has the most to come.
-        let read = tokio::time::timeout(intake::PATIENCE, axum::body::to_bytes(body, max)).await;
-        (read.map_err(|_| Fail::Busy)?.map_err(|_| too_large())?, room)
-    };
-    if let Some(hash) = named
-        && sha256(&body) != hash
-    {
-        // Nobody signed this. What comes before the header existed is answered as it always was.
-        if req.intake.signed {
-            return Err(Fail::Unauthorized("the body isn't the one aza-body names".into()));
-        }
-        (req.body_hash, req.verified) = Default::default();
-    }
-    req.body = body;
-    let turn = node.pools.turn(req.intake.whole).await.ok_or(Fail::Busy)?;
-    let at = node.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let result = at.dispatch(req);
-        drop(room);
-        result
-    });
-    let (status, kind, bytes) = encode(result.await.unwrap_or_else(|e| Err(failed(e))));
-    let kind = [("content-type", kind)];
-    if bytes.len() <= intake::LARGE_ANSWER {
-        return Ok((status, kind, bytes).into_response());
-    }
-    let room = node.pools.answer(bytes.len()).await.ok_or(Fail::Busy)?;
-    drop(turn);
-    let length = bytes.len();
-    // Handed over a piece at a time, so whoever stops reading doesn't keep it here.
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(1);
-    tokio::spawn(async move {
-        let _room = room;
-        let mut bytes = Bytes::from(bytes);
-        while !bytes.is_empty() {
-            let piece = bytes.split_to(bytes.len().min(intake::LARGE_ANSWER));
-            if !matches!(tokio::time::timeout(intake::PATIENCE, tx.send(Ok(piece))).await, Ok(Ok(()))) {
-                return;
+    req.body = room::read(body, max, &req.share).await.map_err(|e| match e {
+        room::Unread::TooLarge => too_large(),
+        room::Unread::Gone => Fail::Busy,
+    })?;
+    if let Some(named) = named {
+        let hash = if req.body.is_small() {
+            sha256(req.body.bytes())
+        } else {
+            let (hash, back) = work(&node, req, |_, req, _| Ok(sha256(req.body.bytes()))).await?;
+            req = back;
+            hash?
+        };
+        if hash != named {
+            // Nobody signed this. What comes before the header existed is answered as it always was.
+            if req.intake.signed {
+                return Err(Fail::Unauthorized("the body isn't the one aza-body names".into()));
             }
+            (req.body_hash, req.verified) = Default::default();
         }
-    });
-    let pieces = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|p| (p, rx)) });
-    let body = axum::body::Body::from_stream(pieces);
-    Ok((status, kind, [("content-length", length.to_string())], body).into_response())
+    }
+    // Encoded in its turn too, so there are never more large answers in the making than turns.
+    let (result, req) = work(&node, req, |node, req, turn| match node.dispatch(req, turn) {
+        Err(Fail::Turn(turn)) => Err(Fail::Turn(turn)),
+        result => Ok(encode(result)),
+    })
+    .await?;
+    let ((status, kind, bytes), signed) = (result?, req.is_signed());
+    drop(req);
+    let headers = [("content-type", kind.to_string()), ("content-length", bytes.len().to_string())];
+    Ok((status, headers, room::answer(bytes, &node.room, signed)).into_response())
 }
 
 /// `GET journal/{identity}/{app}/watch`.
 async fn watch_journal(node: Arc<Node>, req: Req) -> Response {
-    let open = move || {
+    let open = |node: &Node, req: &Req, turn: Turn| {
         let (id, app) = (hex_seg(&req.segs[1])?, app_seg(&req.segs[2])?);
         let since = req.since()?;
         // Who may watch comes first: only for them is anything kept.
-        node.permit_watch(&id, &app, &req, false)?;
+        node.permit_watch(&id, &app, req, turn, false)?;
         let watch = node.watches.open(&id, &app).ok_or_else(|| Fail::TooLarge("too many watches".into()))?;
         // And again now that it listens, so nothing falls between: no news, and no change to who
         // may watch.
-        let head = node.permit_watch(&id, &app, &req, true)?;
+        let head = node.permit_watch(&id, &app, req, Turn::Log, true)?;
         Ok(watch::body(watch, head, since))
     };
-    match tokio::task::spawn_blocking(open).await {
-        Ok(Ok(body)) => ([("content-type", "text/event-stream"), ("cache-control", "no-store")], body).into_response(),
-        Ok(Err(e)) => respond(Err(e)),
-        Err(e) => respond(Err(Fail::Internal(e.to_string()))),
+    match work(&node, req, open).await.and_then(|(result, _)| result) {
+        Ok(body) => ([("content-type", "text/event-stream"), ("cache-control", "no-store")], body).into_response(),
+        Err(e) => respond(Err(e)),
     }
 }
 
@@ -1372,11 +1627,16 @@ pub async fn serve_until(
         loop {
             each.tick().await;
             let (node, sweep) = (saving.clone(), ticks.is_multiple_of(SWEEP_EVERY));
+            let alive = ticks.is_multiple_of(ALIVE_EVERY / SAVE_NONCES);
             ticks += 1;
             let _ = tokio::task::spawn_blocking(move || {
                 node.flush();
+                if alive {
+                    node.stay_alive();
+                }
                 if sweep {
                     node.sweep_all();
+                    node.check_chunks();
                 }
             })
             .await;

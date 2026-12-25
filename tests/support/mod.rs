@@ -75,9 +75,11 @@ impl Notes {
         self.notes.insert(name.as_text().unwrap().into(), data.as_bytes().unwrap().to_vec());
     }
 
-    pub fn apply(&mut self, page: Page) {
-        for part in page.snapshot.into_iter().flat_map(|s| s.parts) {
-            self.set(&part);
+    pub async fn apply(&mut self, page: Page) {
+        if let Some(snapshot) = &page.snapshot {
+            for i in 0..snapshot.len() {
+                self.set(&snapshot.part(i).await.expect("a part"));
+            }
         }
         for e in page.entries {
             match e {
@@ -98,7 +100,7 @@ impl Notes {
         loop {
             let page = c.journal()?.sync(&self.cursor(), None).await?;
             let more = page.more;
-            self.apply(page);
+            self.apply(page).await;
             if !more {
                 return Ok(());
             }

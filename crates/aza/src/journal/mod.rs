@@ -33,10 +33,6 @@ pub const STAMP_SKEW: u64 = 300_000;
 /// Names a run of a node, and with it the positions that run gave out (`aza_core::journal::Era`).
 /// Positions given out before nodes named their runs are of the one that is all zeros.
 pub type Epoch = [u8; 16];
-/// The largest position, count or version a node takes from another: far more than any account
-/// comes to, and far from where the node's own numbers end.
-pub const MAX_COUNT: u64 = 1 << 53;
-
 pub(crate) fn hash_at(v: &Value, key: &str) -> Option<Hash> {
     v.get(key)?.as_hash()
 }
@@ -192,7 +188,9 @@ impl Sealed {
     }
 
     fn aad(&self, at: Place) -> Vec<u8> {
+        // Not where it stands: a new home gives it a position of its own.
         let mut m = self.header();
+        m.retain(|(k, _)| *k != "upto");
         m.extend([("identity", at.identity.into()), ("app", at.app.into())]);
         Value::map(m).to_bytes()
     }
@@ -592,108 +590,24 @@ impl ChunkInfo {
     }
 }
 
-/// A client's place in a journal, as it moves between nodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Writer {
-    pub writer: Hash,
-    pub n: u64,
-    pub id: Hash,
-    pub seq: u64,
-}
-
-/// A run of a node and the first of an identity's positions it gave out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Run {
-    pub epoch: Epoch,
-    pub first: u64,
-}
-
-/// Part of a journal exactly as a node holds it, old items included: for moving it to another
-/// node and for writing it again under a new data secret.
+/// Part of a journal exactly as a node holds it, items included, for writing it again under a new
+/// data secret.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Portion {
     pub entries: Vec<Stored>,
-    /// These four are whole in the first portion, and empty after.
+    /// Whole in the first portion, and empty after.
     pub snapshots: Vec<Sealed>,
-    pub writers: Vec<Writer>,
-    pub runs: Vec<Run>,
-    pub dropped: u64,
-    /// The latest time of a batch the node took, in milliseconds.
-    pub latest: u64,
-    /// The first portion of a journal. The last, without `more`, puts all of them in place of
-    /// what the other node held of it.
-    pub first: bool,
     pub cursor: u64,
     pub more: bool,
 }
 
-/// Whether positions rise from `from`, none past `MAX_COUNT`.
-fn rising(all: impl Iterator<Item = u64>, from: u64) -> bool {
-    let mut last = from;
-    all.into_iter().all(|n| n > std::mem::replace(&mut last, n) && n <= MAX_COUNT)
-}
-
 impl Portion {
-    /// Whether every number in it is in order and in reason, `after` being the cursor of the
-    /// portion before. Both nodes and devices check: the node it comes from may be hostile.
-    pub fn sound(&self, after: u64) -> bool {
-        let newest = self.snapshots.iter().map(|s| s.upto).max().unwrap_or(0);
-        self.first == (after == 0)
-            && self.cursor <= MAX_COUNT
-            && rising(self.entries.iter().map(Stored::seq), after)
-            && self.entries.last().is_none_or(|e| e.seq() <= self.cursor)
-            && (!self.more || self.cursor > after)
-            && rising(self.snapshots.iter().map(|s| s.upto), 0)
-            && self.runs.windows(2).all(|r| r[0].first < r[1].first)
-            && self.runs.iter().all(|r| r.first <= MAX_COUNT)
-            && self.writers.iter().all(|w| w.n <= MAX_COUNT && w.seq <= MAX_COUNT)
-            && self.dropped <= newest
-            && self.entries.iter().all(|e| match e {
-                Stored::Batch(_, b) => b.n <= MAX_COUNT,
-                Stored::Item(_, i) => i.version <= MAX_COUNT,
-            })
-    }
-}
-
-impl Portion {
-    pub fn to_value(&self) -> Value {
-        let writer = |w: &Writer| {
-            Value::map([("writer", w.writer.into()), ("n", w.n.into()), ("id", w.id.into()), ("seq", w.seq.into())])
-        };
-        let run = |r: &Run| Value::map([("epoch", r.epoch.to_vec().into()), ("first", r.first.into())]);
-        Value::map([
-            ("entries", Value::Array(self.entries.iter().map(Stored::to_value).collect())),
-            ("snapshots", Value::Array(self.snapshots.iter().map(Sealed::to_value).collect())),
-            ("writers", Value::Array(self.writers.iter().map(writer).collect())),
-            ("runs", Value::Array(self.runs.iter().map(run).collect())),
-            ("dropped", self.dropped.into()),
-            ("latest", self.latest.into()),
-            ("first", self.first.into()),
-            ("cursor", self.cursor.into()),
-            ("more", self.more.into()),
-        ])
-    }
-
     pub fn from_value(v: &Value) -> Result<Portion> {
         let bad = || Error::Malformed("journal portion");
-        let list = |key: &str| v.get(key).and_then(Value::as_array).ok_or_else(bad);
-        let writer = |w: &Value| {
-            Some(Writer {
-                writer: hash_at(w, "writer")?,
-                n: w.get("n")?.as_u64()?,
-                id: hash_at(w, "id")?,
-                seq: w.get("seq")?.as_u64()?,
-            })
-        };
-        let run = |r: &Value| Some(Run { epoch: epoch_at(r)?, first: r.get("first")?.as_u64()? });
+        let snapshots = v.get("snapshots").and_then(Value::as_array).ok_or_else(bad)?;
         Ok(Portion {
             entries: Stored::list(v.get("entries").ok_or_else(bad)?)?,
-            snapshots: list("snapshots")?.iter().map(Sealed::from_value).collect::<Result<_>>()?,
-            writers: list("writers")?.iter().map(|w| writer(w).ok_or_else(bad)).collect::<Result<_>>()?,
-            runs: list("runs")?.iter().map(|r| run(r).ok_or_else(bad)).collect::<Result<_>>()?,
-            dropped: v.get("dropped").and_then(Value::as_u64).ok_or_else(bad)?,
-            latest: v.get("latest").and_then(Value::as_u64).ok_or_else(bad)?,
-            first: v.get("first").and_then(Value::as_bool).ok_or_else(bad)?,
+            snapshots: snapshots.iter().map(Sealed::from_value).collect::<Result<_>>()?,
             cursor: v.get("cursor").and_then(Value::as_u64).ok_or_else(bad)?,
             more: v.get("more").and_then(Value::as_bool).ok_or_else(bad)?,
         })

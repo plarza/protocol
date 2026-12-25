@@ -100,7 +100,7 @@ async fn walkthrough() {
     let place = aza::journal::Place { identity: id, app: "coach.aza.network" };
     let raw = nc.get_portion(place, 0, &device).await.unwrap();
     assert_eq!(raw.entries.len(), 2);
-    let raw = raw.to_value().to_bytes();
+    let raw = raw.entries.iter().flat_map(|e| e.to_value().to_bytes()).collect::<Vec<_>>();
     assert!(!raw.windows(6).any(|w| w == b"squats") && !raw.windows(8).any(|w| w == b"workouts"));
 
     // 8. Plarza: posts are public records anyone can check came from @sidny.me. One client was

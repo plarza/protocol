@@ -28,7 +28,6 @@ libcrux-ml-dsa = "0.0.12"
 libcrux-ml-kem = "0.0.12"
 libcrux-sha2.workspace = true
 libcrux-traits = "0.0.10"
-psl = "2.1.267"
 reqwest = { workspace = true, optional = true }
 serde_json = { version = "1.0.154", optional = true }
 thiserror = "2.0.21"

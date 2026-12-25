@@ -6,13 +6,13 @@ use aza::aza_core::journal::Era;
 use aza::crypto::Hash;
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Connections that only read.
-const READERS: usize = 4;
+pub const READERS: usize = 4;
 
 pub struct Store {
     writer: Mutex<Db>,
@@ -27,6 +27,10 @@ pub struct Store {
 pub struct Db {
     db: Connection,
     pub after: RefCell<After>,
+    /// Whether a long change log may be read now, in this turn.
+    pub long: Cell<bool>,
+    /// One that was read before this transaction.
+    pub(crate) brought: RefCell<Option<Arc<crate::Held>>>,
     /// The run (`aza_core::journal::Era`) this process gives out each identity's positions under.
     runs: RefCell<HashMap<Hash, [u8; 16]>>,
 }
@@ -73,8 +77,11 @@ CREATE TABLE IF NOT EXISTS batches (journal INTEGER NOT NULL, seq INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS writers (journal INTEGER NOT NULL, writer BLOB NOT NULL, n INTEGER NOT NULL, id BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(journal, writer)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS snapshots (journal INTEGER NOT NULL, upto INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(journal, upto));
 CREATE TABLE IF NOT EXISTS snapshot_chunks (journal INTEGER NOT NULL, name BLOB NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(journal, name, upto)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS chunks (journal INTEGER NOT NULL, name BLOB NOT NULL, size INTEGER NOT NULL, file INTEGER NOT NULL, made INTEGER NOT NULL, PRIMARY KEY(journal, name)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chunks (journal INTEGER NOT NULL, name BLOB NOT NULL, size INTEGER NOT NULL, file INTEGER NOT NULL, made INTEGER NOT NULL, checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(journal, name)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS chunks_by_age ON chunks (made) WHERE file != 1;
+CREATE TABLE IF NOT EXISTS arrivals (identity BLOB PRIMARY KEY, id BLOB NOT NULL, counter INTEGER NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS parts (identity BLOB NOT NULL, n INTEGER NOT NULL, hash BLOB NOT NULL, data BLOB NOT NULL, PRIMARY KEY(identity, n));
+CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage (identity BLOB PRIMARY KEY, data INTEGER NOT NULL, parts INTEGER NOT NULL, files INTEGER NOT NULL) WITHOUT ROWID;
 ";
 
@@ -131,11 +138,39 @@ pub struct Usage {
     pub files: u64,
 }
 
-/// Where a journal is put together while it arrives from another node: beside the app's own, under
-/// a name no app can have.
-pub fn incoming(app: &str) -> String {
-    format!("incoming:{app}")
+/// A move to this node that hasn't ended.
+#[derive(Clone, Debug)]
+pub struct ArrivalRow {
+    /// The random ID of the device's attempt, or nothing's once its parts were dropped.
+    pub id: Hash,
+    /// The newest position the old home gave out.
+    pub counter: u64,
 }
+
+/// The tables whose rows move as they are, in the order they are stored: what each is called in a
+/// `Row`, and for a list the column to go by and the columns beside the row's own bytes.
+pub struct Moved {
+    table: &'static str,
+    row: &'static str,
+    order: &'static str,
+    beside: &'static [(&'static str, &'static str)],
+}
+
+const fn moved(table: &'static str, row: &'static str) -> Moved {
+    Moved { table, row, order: "rowid", beside: &[] }
+}
+
+pub const MOVED: [Moved; 9] = [
+    moved("certificates", "certificate"),
+    moved("envelopes", "envelope"),
+    moved("profiles", "profile"),
+    Moved { order: "counter", ..moved("records", "record") },
+    moved("blobs", "blob"),
+    moved("tags", "tag"),
+    Moved { beside: &[("tag", "under")], ..moved("registrations", "registration") },
+    Moved { order: "counter", beside: &[("box", "box")], ..moved("inbox", "inbox") },
+    Moved { beside: &[("tag", "under"), ("client", "client")], ..moved("keypackages", "keypackage") },
+];
 
 /// A stored tag binding.
 #[derive(Clone, Debug)]
@@ -179,6 +214,15 @@ fn usage_triggers(table: &str, column: &str, size: &str, owner: &str) -> String 
            UPDATE usage SET {column} = {column} + {new} - {old} WHERE identity = {to}; END;"
     )
 }
+
+/// Once an app has a journal, no version of the node takes an item for it unless it is this one and
+/// says so: an older one, run again after this one, would take an old app's edit, which then loses
+/// to whatever the journal says of the same thing.
+const NO_ITEMS: &str = "BEGIN
+    SELECT RAISE(ABORT, 'updated on another device: update this one') WHERE NOT EXISTS (SELECT 1 FROM facts WHERE name = 'items')
+      AND EXISTS (SELECT 1 FROM journals j WHERE j.identity = NEW.identity AND j.app = NEW.app
+        AND (j.newest > 0 OR EXISTS (SELECT 1 FROM writers w WHERE w.journal = j.id)));
+  END;";
 
 /// The owner of a row of a journal's table.
 const JOURNAL_OWNER: &str = "(SELECT identity FROM journals WHERE id = $.journal)";
@@ -248,7 +292,13 @@ impl Db {
         // FULL: what a client was told is stored outlives a power cut. Recursive triggers, so
         // replacing a row counts as removing the old one.
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA recursive_triggers = ON;")?;
-        Ok(Db { db, after: Default::default(), runs: Default::default() })
+        Ok(Db {
+            db,
+            after: Default::default(),
+            long: Default::default(),
+            brought: Default::default(),
+            runs: Default::default(),
+        })
     }
 
     /// Adds what the database lacks and counts what everyone holds: afterwards triggers keep
@@ -256,6 +306,12 @@ impl Db {
     fn prepare(&self) -> Q<()> {
         self.begin()?;
         self.db.execute_batch(SCHEMA)?;
+        for when in ["INSERT", "UPDATE"] {
+            let name = when.to_lowercase();
+            self.db.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS no_items_{name} BEFORE {when} ON sync {NO_ITEMS}"
+            ))?;
+        }
         let mut sums = Vec::new();
         let journals = "JOIN journals ON journals.id = journal";
         for t in QUOTA_TABLES {
@@ -375,15 +431,9 @@ impl Db {
         Ok(std::iter::once(Era { id: 0, first: 0 }).chain(named).collect())
     }
 
-    /// Puts another node's runs in place of this one's.
-    pub fn set_runs(&self, identity: &Hash, runs: &[(u64, [u8; 16])]) -> Q<()> {
-        self.run("DELETE FROM runs WHERE identity = ?1", [identity])?;
-        for (first, epoch) in runs {
-            let sql = "INSERT INTO runs (identity, first, epoch) VALUES (?1, ?2, ?3)";
-            self.run(sql, params![identity, *first as i64, epoch])?;
-        }
+    /// Makes the identity's next position the first of a run of its own.
+    pub fn start_run(&self, identity: &Hash) {
         self.runs.borrow_mut().remove(identity);
-        Ok(())
     }
 
     pub fn counter(&self, identity: &Hash) -> Q<u64> {
@@ -398,6 +448,17 @@ impl Db {
 
     pub fn change_count(&self, identity: &Hash) -> Q<u64> {
         Ok(self.one::<i64>("SELECT COUNT(*) FROM changes WHERE identity = ?1", [identity])?.unwrap_or(0) as u64)
+    }
+
+    pub fn has_change(&self, identity: &Hash, hash: &Hash) -> Q<bool> {
+        let sql = "SELECT 1 FROM changes WHERE identity = ?1 AND hash = ?2";
+        Ok(self.one::<i64>(sql, [identity, hash])?.is_some())
+    }
+
+    /// The bytes in a log.
+    pub fn log_size(&self, identity: &Hash) -> Q<u64> {
+        let sql = "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM changes WHERE identity = ?1";
+        Ok(self.one::<i64>(sql, [identity])?.unwrap_or(0) as u64)
     }
 
     pub fn add_change(&self, identity: &Hash, hash: &Hash, data: &[u8]) -> Q<()> {
@@ -470,25 +531,20 @@ impl Db {
         self.after.borrow_mut().news.push((*identity, app.into(), seq));
     }
 
-    /// Puts an item where another node had it, unless a newer version is here.
-    #[allow(clippy::too_many_arguments)]
-    pub fn put_item_at(
-        &self,
-        identity: &Hash,
-        app: &str,
-        name: &str,
-        version: u64,
-        secret: &Hash,
-        data: &[u8],
-        seq: u64,
-    ) -> Q<()> {
-        self.run(
-            "INSERT INTO sync (identity, app, name, version, secret, data, counter) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(identity, app, name) DO UPDATE SET version = ?4, secret = ?5, data = ?6, counter = ?7
-             WHERE version <= ?4",
-            params![identity, app, name, version as i64, secret, data, seq as i64],
-        )
-        .map(drop)
+    /// Runs `f`, in which items are stored for apps that have a journal too.
+    pub fn allowing_items<T>(&self, f: impl FnOnce() -> Q<T>) -> Q<T> {
+        self.set_fact("items", 1)?;
+        let done = f();
+        self.run("DELETE FROM facts WHERE name = 'items'", [])?;
+        done
+    }
+
+    pub fn fact(&self, name: &str) -> Q<Option<u64>> {
+        Ok(self.one::<i64>("SELECT value FROM facts WHERE name = ?1", [name])?.map(|v| v as u64))
+    }
+
+    pub fn set_fact(&self, name: &str, value: u64) -> Q<()> {
+        self.run("INSERT OR REPLACE INTO facts (name, value) VALUES (?1, ?2)", params![name, value as i64]).map(drop)
     }
 
     /// Raises the identity's counter to at least `to`.
@@ -501,15 +557,13 @@ impl Db {
 
     /// Every app the identity has items or a journal for.
     pub fn apps(&self, identity: &Hash) -> Q<Vec<String>> {
-        let sql = "SELECT DISTINCT app FROM sync WHERE identity = ?1 UNION SELECT app FROM journals WHERE identity = ?1 AND app NOT LIKE 'incoming:%' ORDER BY app";
+        let sql = "SELECT DISTINCT app FROM sync WHERE identity = ?1 UNION SELECT app FROM journals WHERE identity = ?1 ORDER BY app";
         self.rows(sql, [identity], |r| r.get(0))
     }
 
     /// Whether any app has more than items.
     pub fn has_journals(&self, identity: &Hash) -> Q<bool> {
-        Ok(self
-            .one::<i64>("SELECT 1 FROM journals WHERE identity = ?1 AND app NOT LIKE 'incoming:%' LIMIT 1", [identity])?
-            .is_some())
+        Ok(self.one::<i64>("SELECT 1 FROM journals WHERE identity = ?1 LIMIT 1", [identity])?.is_some())
     }
 
     /// A journal's row; for an app with items at most, what its row would be, with `id` 0.
@@ -633,6 +687,12 @@ impl Db {
         self.rows("SELECT DISTINCT name FROM snapshot_chunks WHERE journal = ?1", [journal], |r| r.get(0))
     }
 
+    /// The chunks one snapshot needs.
+    pub fn named_by(&self, journal: i64, upto: u64) -> Q<Vec<Hash>> {
+        let sql = "SELECT name FROM snapshot_chunks WHERE journal = ?1 AND upto = ?2";
+        self.rows(sql, [journal, upto as i64], |r| r.get(0))
+    }
+
     pub fn put_snapshot(&self, journal: i64, upto: u64, chunks: &[Hash], data: &[u8]) -> Q<()> {
         let sql = "INSERT INTO snapshots (journal, upto, data) VALUES (?1, ?2, ?3) ON CONFLICT(journal, upto) DO UPDATE SET data = ?3";
         self.run(sql, params![journal, upto as i64, data])?;
@@ -678,25 +738,124 @@ impl Db {
         .map(drop)
     }
 
-    /// Notes how far a journal that is arriving has come.
-    pub fn note_arrival(&self, journal: i64, head: u64, newest: u64, dropped: u64, latest: u64) -> Q<()> {
-        let latest = latest.min(i64::MAX as u64);
-        let sql = "UPDATE journals SET head = ?2, newest = ?3, dropped = ?4, latest = ?5 WHERE id = ?1";
-        self.run(sql, [journal, head as i64, newest as i64, dropped as i64, latest as i64]).map(drop)
+    pub fn set_latest(&self, journal: i64, latest: u64) -> Q<()> {
+        self.run("UPDATE journals SET latest = ?2 WHERE id = ?1", [journal, latest as i64]).map(drop)
     }
 
-    /// Puts a journal that has arrived whole in place of what `to` held, chunks aside.
-    pub fn replace_journal(&self, from: i64, to: i64) -> Q<()> {
-        self.clear_journal(to)?;
-        for table in ["batches", "snapshots", "snapshot_chunks", "writers"] {
-            self.run(&format!("UPDATE {table} SET journal = ?2 WHERE journal = ?1"), [from, to])?;
+    // Moving.
+
+    /// The rows of one table as they leave, each encoded, after the one at `after` and until `f`
+    /// has enough. Returns where it stopped, unless there are no more.
+    pub fn leaving(
+        &self,
+        identity: &Hash,
+        of: &Moved,
+        after: u64,
+        mut f: impl FnMut(Vec<u8>) -> bool,
+    ) -> Q<Option<u64>> {
+        let Moved { table, row, order, beside } = of;
+        let columns: String = beside.iter().map(|(column, _)| format!(", {column}")).collect();
+        let data = if *table == "tags" { "tag, app, current, by" } else { "data" };
+        let sql = format!(
+            "SELECT {order}, {data}{columns} FROM {table} WHERE identity = ?1 AND {order} > ?2 ORDER BY {order}"
+        );
+        let mut statement = self.db.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![identity, after as i64])?;
+        while let Some(r) = rows.next()? {
+            let own = match *table {
+                "tags" => {
+                    let (tag, app, current, by) = (h(r.get(1)?), r.get(2)?, r.get(3)?, h(r.get(4)?));
+                    aza::node::TagBinding { tag, app, current, by }.to_value().to_bytes()
+                }
+                "blobs" => aza::Value::from(r.get::<_, Vec<u8>>(1)?).to_bytes(),
+                _ => r.get(1)?,
+            };
+            let mut all = vec![(*row, own)];
+            for (i, (column, name)) in beside.iter().enumerate() {
+                let value = match *column {
+                    "box" => aza::Value::from(r.get::<_, String>(2 + i)?.as_str()),
+                    _ => aza::Value::from(r.get::<_, Vec<u8>>(2 + i)?),
+                };
+                all.push((*name, value.to_bytes()));
+            }
+            if !f(crate::raw::map(all)) {
+                return Ok(Some(r.get::<_, i64>(0)? as u64));
+            }
         }
-        self.run(
-            "UPDATE journals SET (head, newest, dropped, latest) =
-               (SELECT head, newest, dropped, latest FROM journals WHERE id = ?1) WHERE id = ?2",
-            [from, to],
-        )?;
-        self.run("DELETE FROM journals WHERE id = ?1", [from]).map(drop)
+        Ok(None)
+    }
+
+    pub fn arrival(&self, identity: &Hash) -> Q<Option<ArrivalRow>> {
+        let row = |r: &Row| Ok(ArrivalRow { id: r.get(0)?, counter: r.get::<_, i64>(1)? as u64 });
+        Ok(self.rows("SELECT id, counter FROM arrivals WHERE identity = ?1", [identity], row)?.pop())
+    }
+
+    /// Starts a move here, in place of any before. The chunks that are here already are left for as
+    /// long as if they had just come.
+    pub fn begin_arrival(&self, identity: &Hash, id: &Hash, counter: u64, now: u64) -> Q<()> {
+        self.end_arrival(identity)?;
+        let sql = "INSERT INTO arrivals (identity, id, counter, made) VALUES (?1, ?2, ?3, ?4)";
+        self.run(sql, params![identity, id, counter.min(i64::MAX as u64) as i64, now as i64])?;
+        let sql = "UPDATE chunks SET made = ?2 WHERE journal IN (SELECT id FROM journals WHERE identity = ?1)";
+        self.run(sql, params![identity, now as i64]).map(drop)
+    }
+
+    pub fn end_arrival(&self, identity: &Hash) -> Q<()> {
+        self.run("DELETE FROM parts WHERE identity = ?1", [identity])?;
+        self.run("DELETE FROM arrivals WHERE identity = ?1", [identity]).map(drop)
+    }
+
+    /// Drops the parts of moves nobody went on with since `since`. That they began is still known:
+    /// the identity isn't at home here until one ends.
+    pub fn sweep_arrivals(&self, since: u64) -> Q<()> {
+        let old = "SELECT identity FROM arrivals WHERE made < ?1";
+        if self.run(&format!("DELETE FROM parts WHERE identity IN ({old})"), [since as i64])? > 0 {
+            self.run("UPDATE arrivals SET id = randomblob(32) WHERE made < ?1", [since as i64])?;
+        }
+        Ok(())
+    }
+
+    pub fn put_part(&self, identity: &Hash, n: u64, hash: &Hash, data: &[u8]) -> Q<()> {
+        let sql = "INSERT INTO parts (identity, n, hash, data) VALUES (?1, ?2, ?3, ?4)";
+        self.run(sql, params![identity, n as i64, hash, data]).map(drop)
+    }
+
+    pub fn part(&self, identity: &Hash, n: u64) -> Q<Option<Vec<u8>>> {
+        self.one("SELECT data FROM parts WHERE identity = ?1 AND n = ?2", params![identity, n as i64])
+    }
+
+    pub fn part_hash(&self, identity: &Hash, n: u64) -> Q<Option<Hash>> {
+        self.one("SELECT hash FROM parts WHERE identity = ?1 AND n = ?2", params![identity, n as i64])
+    }
+
+    pub fn part_hashes(&self, identity: &Hash) -> Q<Vec<Hash>> {
+        self.rows("SELECT hash FROM parts WHERE identity = ?1 ORDER BY n", [identity], |r| r.get(0))
+    }
+
+    pub fn part_count(&self, identity: &Hash) -> Q<u64> {
+        Ok(self.one::<i64>("SELECT COUNT(*) FROM parts WHERE identity = ?1", [identity])?.unwrap_or(0) as u64)
+    }
+
+    pub fn parts_size(&self, identity: &Hash) -> Q<u64> {
+        let sql = "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM parts WHERE identity = ?1";
+        Ok(self.one::<i64>(sql, [identity])?.unwrap_or(0) as u64)
+    }
+
+    /// Removes everything the identity has here but its change log and chunks.
+    pub fn clear_identity(&self, identity: &Hash) -> Q<()> {
+        for table in QUOTA_TABLES.iter().chain(&["inbox"]) {
+            self.run(&format!("DELETE FROM {table} WHERE identity = ?1"), [identity])?;
+        }
+        for journal in self.rows("SELECT id FROM journals WHERE identity = ?1", [identity], |r| r.get(0))? {
+            self.clear_journal(journal)?;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot_positions(&self, journal: i64) -> Q<Vec<u64>> {
+        self.rows("SELECT upto FROM snapshots WHERE journal = ?1 ORDER BY upto", [journal], |r| {
+            Ok(r.get::<_, i64>(0)? as u64)
+        })
     }
 
     // Chunks.
@@ -716,6 +875,42 @@ impl Db {
         let sql = "INSERT INTO chunks (journal, name, size, file, made) VALUES (?1, ?2, ?3, ?4, ?5)
                    ON CONFLICT(journal, name) DO UPDATE SET size = ?3, file = ?4, made = ?5";
         self.run(sql, params![journal, c.name, c.size as i64, c.kind as i64, now as i64]).map(drop)
+    }
+
+    /// Bytes of snapshots' parts no snapshot names: one may be about to. Of one journal, or all.
+    pub fn pending_parts(&self, journal: Option<i64>) -> Q<u64> {
+        let sql = "SELECT COALESCE(SUM(size), 0) FROM chunks WHERE file = 0 AND journal = COALESCE(?1, journal) AND NOT EXISTS
+                     (SELECT 1 FROM snapshot_chunks s WHERE s.journal = chunks.journal AND s.name = chunks.name)";
+        Ok(self.one::<i64>(sql, [journal])?.unwrap_or(0) as u64)
+    }
+
+    /// Bytes of the parts a journal's snapshots name.
+    pub fn named_parts(&self, journal: i64) -> Q<u64> {
+        let sql = "SELECT COALESCE(SUM(size), 0) FROM chunks WHERE file = 0 AND journal = ?1 AND name IN
+                     (SELECT name FROM snapshot_chunks WHERE journal = ?1)";
+        Ok(self.one::<i64>(sql, [journal])?.unwrap_or(0) as u64)
+    }
+
+    /// Leaves a chunk nothing needs yet for as long as if it had just come.
+    pub fn touch_chunk(&self, journal: i64, name: &Hash, now: u64) -> Q<()> {
+        let sql = "UPDATE chunks SET made = ?3 WHERE journal = ?1 AND name = ?2 AND file = 0";
+        self.run(sql, params![journal, name, now as i64]).map(drop)
+    }
+
+    /// The same for all of them.
+    pub fn touch_chunks(&self, now: u64) -> Q<()> {
+        self.run("UPDATE chunks SET made = MAX(made, ?1) WHERE file != 1", [now as i64]).map(drop)
+    }
+
+    /// The chunks whose bytes were looked at longest ago.
+    pub fn unchecked(&self, most: u64) -> Q<Vec<(i64, Hash, String, ChunkRow)>> {
+        let sql = "SELECT c.name, c.size, c.file, c.journal, j.identity, j.app FROM chunks c JOIN journals j ON j.id = c.journal ORDER BY c.checked LIMIT ?1";
+        self.rows(sql, [most as i64], |r| Ok((r.get(3)?, r.get(4)?, r.get(5)?, chunk_row(r)?)))
+    }
+
+    pub fn set_checked(&self, journal: i64, name: &Hash, now: u64) -> Q<()> {
+        let sql = "UPDATE chunks SET checked = ?3 WHERE journal = ?1 AND name = ?2";
+        self.run(sql, params![journal, name, now as i64]).map(drop)
     }
 
     /// Removes chunks that no file and no snapshot needs and nobody touched since `since`: a

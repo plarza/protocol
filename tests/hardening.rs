@@ -2,9 +2,9 @@
 //! defect. Memory and watches are tested in `crates/aza-node`.
 use aza::aza_app::AzaApp;
 use aza::certificate::{READ, WRITE};
-use aza::change::{Body, Unsigned, now, now_ms};
+use aza::change::now_ms;
 use aza::client::Client;
-use aza::journal::{Append, Appended, Cursor, FileRef, Gap, MAX_COUNT, MAX_PART, Place, SnapshotOutcome};
+use aza::journal::{Append, Appended, Cursor, FileRef, Gap, MAX_PART, Place, SnapshotOutcome};
 use aza::node::{NodeClient, Signer, hex};
 use aza::saved::StorageKey;
 use aza::{Error, merge};
@@ -123,13 +123,13 @@ async fn after_a_restore_no_device_misses_anything() {
     assert_eq!(stale, SnapshotOutcome::Stale);
     let page = j.sync(&m.cursor(), None).await.unwrap();
     assert!(page.rewound);
-    m.apply(page);
+    m.apply(page).await;
     let truth = read(&pad).await.unwrap();
     assert!(truth.iter().all(|(k, v)| m.notes.get(k) == Some(v)));
     // One who had read nothing that was lost isn't told, nor anyone when a node only restarts.
     let page = pad.journal().unwrap().sync(&before.cursor(), None).await.unwrap();
     assert!(!page.rewound && page.entries.len() == 3);
-    before.apply(page);
+    before.apply(page).await;
     stop.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _running = start(&db, port).await;
@@ -257,10 +257,10 @@ async fn batches(n: &NodeClient, a: &AzaApp) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_move_is_finished() {
     for (again, stop) in [
-        (true, ("POST", "/import/")),
+        (true, ("POST", "/arrivals/")),
         (false, ("PUT", "/chunks/")),
         (true, ("POST", "/log/")),
-        (false, ("GET", "/log/")),
+        (false, ("PUT", "/arrivals/")),
     ] {
         let (old, new) = (Gate::node().await, Gate::node().await);
         let mut a = AzaApp::create(&old.url, "A", 6).await.unwrap();
@@ -302,53 +302,6 @@ async fn an_interrupted_move_is_finished() {
     }
 }
 
-/// 6. The reviewer's own steps: `set-home` reached only the old home, and a batch is only there.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_move_that_lost_its_end_brings_everything_along() {
-    let (old, new) = (node().await, node().await);
-    let mut a = AzaApp::create(&old, "A", 6).await.unwrap();
-    let c = client(&mut a, APP).await;
-    for i in 0..5u8 {
-        write(&c, &format!("n{i}"), &noise(3 << 20, i.into())).await.unwrap();
-    }
-    let me = device(&a);
-    let (from, to) = (NodeClient::new(&old).unwrap(), NodeClient::new(&new).unwrap());
-    let export = from.get_export(&a.identity, &me).await.unwrap();
-    to.post_import(&a.identity, &export, &me).await.unwrap();
-    for app in &export.apps {
-        let (at, mut since) = (Place { identity: a.identity, app }, 0);
-        loop {
-            let p = from.get_portion(at, since, &me).await.unwrap();
-            to.post_portion(at, &p, &me).await.unwrap();
-            if !p.more {
-                break;
-            }
-            since = p.cursor;
-        }
-    }
-    write(&c, "meanwhile", b"on the old node").await.unwrap();
-    let change = Unsigned {
-        identity: Some(a.identity),
-        prev: a.log().heads(),
-        time: now(),
-        by: Some(a.device().id),
-        body: Body::SetHome { node: new.clone() },
-    }
-    .sign(&a.device().key);
-    from.post_log(&a.identity, std::slice::from_ref(&change)).await.unwrap();
-    assert!(write(&c, "later", b"x").await.is_err(), "nobody writes until the move is finished");
-    // A first portion alone changes nothing at the new home.
-    let at = Place { identity: a.identity, app: APP };
-    let first = to.get_portion(at, 0, &me).await.unwrap();
-    assert!(first.more);
-    to.post_portion(at, &first, &me).await.unwrap();
-    assert_eq!(batches(&to, &a).await, 5);
-    a.move_home(&new).await.unwrap();
-    assert_eq!(batches(&to, &a).await, 6);
-    write(&c, "later", b"x").await.unwrap();
-    assert_eq!(read(&c).await.unwrap().len(), 7);
-}
-
 /// 7. The old home takes no more files: a client that hasn't heard of the move follows it.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_follow_a_move() {
@@ -374,40 +327,6 @@ async fn files_follow_a_move() {
     let late = client(&mut a, APP).await;
     assert_eq!(late.journal().unwrap().read_file(&before, 0, 20).await.unwrap(), b"an older book");
     assert_eq!(j.files().await.unwrap().len(), 4);
-}
-
-/// 8. Numbers no journal comes to are refused, by the device that carries them and by the node.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_hostile_old_home_cannot_spoil_the_new_one() {
-    let (old, new) = (node().await, node().await);
-    let mut a = AzaApp::create(&old, "A", 6).await.unwrap();
-    let c = client(&mut a, APP).await;
-    write(&c, "a", b"1").await.unwrap();
-    write(&c, "b", b"2").await.unwrap();
-    let (me, at) = (device(&a), Place { identity: a.identity, app: "junk.example" });
-    let (from, to) = (NodeClient::new(&old).unwrap(), NodeClient::new(&new).unwrap());
-    let export = from.get_export(&a.identity, &me).await.unwrap();
-    to.post_import(&a.identity, &export, &me).await.unwrap();
-    let good = from.get_portion(Place { identity: a.identity, app: APP }, 0, &me).await.unwrap();
-    assert!(good.sound(0));
-    let spoil: [fn(&mut aza::journal::Portion); 7] = [
-        |p| p.cursor = i64::MAX as u64,
-        |p| p.cursor = 1,
-        |p| p.entries.reverse(),
-        |p| p.dropped = 5,
-        |p| p.writers[0].n = MAX_COUNT + 1,
-        |p| p.runs[0].first = u64::MAX,
-        |p| p.first = false,
-    ];
-    for (i, spoil) in spoil.iter().enumerate() {
-        let mut p = good.clone();
-        spoil(&mut p);
-        assert!(!p.sound(0), "{i}");
-        assert_eq!(status(to.post_portion(at, &p, &me).await), 400, "{i}");
-    }
-    a.move_home(&new).await.unwrap();
-    assert!(matches!(write(&c, "c", b"3").await.unwrap(), Appended::Stored { .. }));
-    assert_eq!(read(&c).await.unwrap().len(), 3);
 }
 
 /// 9. Once a batch from a day ahead was taken, the stamps the merge rule makes from it are taken

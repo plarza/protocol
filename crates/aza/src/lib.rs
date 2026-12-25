@@ -20,6 +20,7 @@ pub mod handle;
 pub mod identity;
 pub mod journal;
 pub mod message;
+pub mod moving;
 pub mod node;
 pub mod profile;
 pub mod record;
