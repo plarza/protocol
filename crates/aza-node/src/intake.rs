@@ -56,6 +56,8 @@ pub fn intake(method: &Method, segs: &[&str]) -> Intake {
         // One row of a move may be a blob, which came in a body of its own.
         (&Method::PUT, ["arrivals", ..]) => signed(MAX_BODY + SMALL, MAX_ITEMS),
         (&Method::POST, ["arrivals", _, _] | ["rewrite", ..]) => signed(MAX_BODY, MAX_ITEMS),
+        // Checked against a key that is in the body, so anyone's is decoded.
+        (&Method::POST, ["certificates", ..]) => open(SMALL),
         (&Method::POST, ["pairing"]) | (&Method::PUT, ["pairing", ..]) => open(SMALL),
         (&Method::POST, ["inbox", ..]) => open(crate::MAX_INBOX_ITEM + SMALL),
         (&Method::GET | &Method::DELETE, _) => open(SMALL),

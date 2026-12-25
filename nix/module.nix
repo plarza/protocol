@@ -76,6 +76,8 @@ in
         SystemCallFilter = [ "@system-service" ];
         UMask = "0077";
         MemoryMax = "1G";
+        # The usual 1,024 is as many connections as one person can open.
+        LimitNOFILE = 16384;
         Slice = cfg.slice;
         Restart = "always";
         RestartSec = "2s";

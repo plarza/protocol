@@ -150,7 +150,8 @@ impl Stranger {
             let (key, mut prev) = (master_key(&a), a.log().heads());
             for _ in 0..longer {
                 let changes = chain(&a, &key, &mut prev, 256);
-                a.node().post_log(&a.identity, &changes).await.unwrap();
+                // As many as the node keeps.
+                let _ = a.node().post_log(&a.identity, &changes).await;
                 held = list(&changes[..1]);
             }
             accounts.push(a);

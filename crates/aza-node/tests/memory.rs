@@ -122,7 +122,7 @@ async fn strangers_cannot_make_the_node_take_much_memory() {
     }
     let peak = node.peak_mib();
     eprintln!("peak: {started} MiB with one account, {peak} MiB after the floods");
-    assert!(released || peak < LIMIT_MIB * 3 / 4, "{peak} MiB");
+    assert!(released || peak < LIMIT_MIB / 2, "{peak} MiB");
 }
 
 /// An account is cheap to make, so its owner is hardly less of a stranger.

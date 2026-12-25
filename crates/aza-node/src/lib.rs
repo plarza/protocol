@@ -1078,6 +1078,11 @@ impl Node {
     /// data, blobs, tag bindings, registrations, inbox items and key packages are kept as they
     /// were, without the usual version and client checks.
     fn post_import(&self, id: &Hash, req: &Req, turn: Turn) -> R<Reply> {
+        // Whoever sent it is only known from inside it, so it takes the one turn there is for large
+        // bodies from anyone.
+        if turn != Turn::Log && req.body.len() > SMALL_BODY {
+            return Err(Fail::Turn(Turn::Log));
+        }
         if self.reading(turn, |s| self.full(s))? {
             return Err(node_full());
         }
@@ -1587,9 +1592,11 @@ async fn watch_journal(node: Arc<Node>, req: Req) -> Response {
         // And again now that it listens, so nothing falls between: no news, and no change to who
         // may watch.
         let head = node.permit_watch(&id, &app, req, Turn::Log, true)?;
-        Ok(watch::body(watch, head, since))
+        req.share.sign();
+        Ok((watch, head, since))
     };
-    match work(&node, req, open).await.and_then(|(result, _)| result) {
+    let opened = work(&node, req, open).await.and_then(|(result, req)| Ok((result?, req.share)));
+    match opened.map(|((watch, head, since), share)| watch::body(watch, head, since, share)) {
         Ok(body) => ([("content-type", "text/event-stream"), ("cache-control", "no-store")], body).into_response(),
         Err(e) => respond(Err(e)),
     }

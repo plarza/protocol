@@ -631,5 +631,15 @@ Everything apps and other implementations depend on is in the sections above. Th
 - The node keeps chunks as files beside the database, in `<database>.chunks/<identity>/<app>/<name>`. A backup needs both. Whether a chunk is there is judged by its file: one that is missing is asked for again and taken again.
 - `futures-util` is the one dependency journals added, for reading several chunks at once and for a watch's answer; it was linked already, through the HTTP client and server.
 - A nonce used by a request that only reads is saved with the next write, within 64 seconds, or when the node is told to stop. If the node crashes before that, whoever recorded such a request, inside TLS, could have it answered once more.
-- The node keeps at most 100,000 changes per log, inbox items of at most 1 MiB and 100 MB of them per identity, and 100 MB of other data per identity unless `--quota` says otherwise.
+- The node keeps inbox items of at most 1 MiB and 100 MB of them per identity, and 100 MB of other data per identity unless `--quota` says otherwise. Bodies and answers hold at most 128 MiB together, for everyone: past that, what held the most for the longest is let go with 503 (`room.rs`).
+- The largest certificate there can be, with the longest names and every scope, is 7,269 bytes: neither devices nor history make it larger. The node takes 64 KiB in `POST certificates`; an app's server can stop at 8 KiB.
+
+### Replacing a running node
+
+A newer node runs on the older one's database: it adds tables beside the old ones and changes no row. Going back is starting the older program again. It doesn't see journals, so apps that have one keep what they write until the newer node is back, and the database refuses items for them meanwhile; everything else goes on.
+
+1. Rehearse it on a copy, with last night's dump: `scripts/rehearse-move.sh aza-node.sql <old aza-node> <new aza-node>`. It goes forward, back and forward again, and compares every account's answers and every row.
+2. Copy the database: `sqlite3 aza-node.db ".backup before.db"`.
+3. Replace the program and restart. `/healthz` answers 200 once it is ready.
+4. To go back, put the older program back and restart. The copy from step 2 is only for a damaged disk: what was written since isn't in it.
 - A new device shows a handle only once its DNS record names the identity, and joins only once the person confirms (`Joined::confirm`).

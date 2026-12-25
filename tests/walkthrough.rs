@@ -272,3 +272,25 @@ async fn walkthrough() {
     mac.open_master(&master_file, "correct horse").await.unwrap();
     assert!(mac.holds_master());
 }
+
+/// How large a certificate gets: with the longest names there are and every scope. Neither devices
+/// nor history make it any larger. A node takes 64 KiB, an app's server about 8.
+#[test]
+fn the_largest_certificate_is_under_eight_kib() {
+    use aza::certificate::{Certificate, Grant, PUBLISH, READ, RECEIVE, SIGN_IN, WRITE};
+    use aza::crypto::{EncKey, SigningKey};
+    let label = "a".repeat(63);
+    let name = format!("{label}.{label}.{label}.{}", "a".repeat(61));
+    assert_eq!(name.len(), 253);
+    let grant = Grant {
+        identity: [7; 32],
+        node: format!("https://{name}:65535"),
+        app: name,
+        client: SigningKey::generate().public().to_vec(),
+        enc: Some(EncKey::generate().public().to_vec()),
+        scopes: [SIGN_IN, PUBLISH, READ, WRITE, RECEIVE].map(String::from).to_vec(),
+    };
+    let size = Certificate::sign(grant, u64::MAX, [9; 32], &SigningKey::generate()).unwrap().to_bytes().len();
+    eprintln!("the largest certificate: {size} bytes");
+    assert!(size < 1 << 13, "{size}");
+}

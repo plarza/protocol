@@ -1,9 +1,9 @@
 //! How much large requests and answers may hold in memory together: the unit is stopped at 1 GiB.
 //!
-//! Nothing here makes anyone wait. Bytes count once they are here, and what is at most `SMALL`
-//! doesn't count: there are only as many of those as connections. When the rest comes to more than
-//! `MOST`, what held the most for the longest is let go, so slow and idle connections make room
-//! for others and not the other way round. What someone the node knows signed goes last.
+//! Nothing here makes anyone wait. Bytes count once they are here, and each request counts as
+//! `OPEN` more, for what a connection takes. When all of it comes to more than `MOST`, what held
+//! the most for the longest is let go, so slow and idle connections make room for others and not
+//! the other way round. What someone the node knows signed goes last.
 use axum::body::{Body, Bytes};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -14,7 +14,11 @@ use tokio::sync::Notify;
 const SMALL: usize = 1 << 16;
 /// How much less a signed one weighs.
 const SIGNED: u128 = 1 << 6;
-const MOST: usize = 192 << 20;
+/// More than the largest answer about one app, 100 MB.
+const MOST: usize = 128 << 20;
+/// Eight thousand of these fill the room, which is fewer connections than the node may have
+/// (`nix/module.nix`).
+const OPEN: usize = 1 << 14;
 
 #[derive(Default)]
 pub struct Room(Mutex<Held>);
@@ -64,7 +68,10 @@ impl Room {
         held.next += 1;
         let id = held.next;
         held.shares.insert(id, Holding { bytes: 0, since: Instant::now(), signed, gone: gone.clone() });
-        Share { room: self.clone(), id, gone }
+        drop(held);
+        let share = Share { room: self.clone(), id, gone };
+        share.holds(0);
+        share
     }
 }
 
@@ -73,12 +80,16 @@ impl Share {
     /// be this one.
     fn holds(&self, bytes: usize) {
         let mut held = self.room.held();
-        let counted = if bytes <= SMALL { 0 } else { bytes };
+        let counted = OPEN + bytes;
         let Some(share) = held.shares.get_mut(&self.id) else { return };
         let before = std::mem::replace(&mut share.bytes, counted);
         held.total = held.total - before + counted;
         while held.total > MOST {
-            let Some(most) = held.shares.iter().max_by_key(|(_, s)| s.weight()).map(|(id, _)| *id) else { return };
+            let Some(most) =
+                held.shares.iter().max_by_key(|(id, s)| (s.weight(), std::cmp::Reverse(**id))).map(|(id, _)| *id)
+            else {
+                return;
+            };
             held.let_go(most);
         }
     }
@@ -197,6 +208,15 @@ pub fn answer(bytes: Vec<u8>, room: &Arc<Room>, signed: bool) -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn too_many_open_requests_let_go_of_the_oldest() {
+        let room = Arc::new(Room::default());
+        let shares: Vec<Share> = (0..MOST / OPEN + 1).map(|_| room.share(false)).collect();
+        let held = room.held();
+        assert_eq!((held.shares.len(), held.total), (MOST / OPEN, MOST));
+        assert!(held.shares.contains_key(&shares.last().unwrap().id));
+    }
 
     #[test]
     fn a_body_in_crumbs_takes_no_more_than_its_size() {

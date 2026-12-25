@@ -1,5 +1,6 @@
 //! Watches: requests a node answers for as long as they last, with a journal's newest position
 //! each time it changes.
+use crate::room::Share;
 use axum::body::Body;
 use aza::crypto::Hash;
 use aza::journal::WATCH_BEAT;
@@ -77,25 +78,30 @@ impl Watches {
 }
 
 /// The answer's body, as server-sent events: `data: <position>` past `told`, and a comment now
-/// and then so both ends know the other is there.
-pub fn body(watch: Watch, head: u64, told: u64) -> Body {
+/// and then so both ends know the other is there. Its share is that of the request: where there are
+/// too many connections the oldest watches end, and whoever still wants one asks again.
+pub fn body(watch: Watch, head: u64, told: u64, share: Share) -> Body {
     // A comment first, so whoever waits for the answer has it at once.
-    let state = (watch, head, told, true);
-    Body::from_stream(futures_util::stream::unfold(state, |(mut watch, mut head, mut told, first)| async move {
+    let state = (watch, head, told, true, share);
+    Body::from_stream(futures_util::stream::unfold(state, |(mut watch, mut head, mut told, first, share)| async move {
         if first {
-            return Some((Ok::<_, std::convert::Infallible>(":\n\n".to_string()), (watch, head, told, false)));
+            return Some((Ok::<_, std::convert::Infallible>(":\n\n".to_string()), (watch, head, told, false, share)));
         }
         loop {
             let rx = watch.rx.as_mut()?;
             head = head.max(*rx.borrow_and_update());
             if head > told {
                 told = head;
-                return Some((Ok(format!("data: {head}\n\n")), (watch, head, told, false)));
+                return Some((Ok(format!("data: {head}\n\n")), (watch, head, told, false, share)));
             }
-            match tokio::time::timeout(Duration::from_secs(WATCH_BEAT), rx.changed()).await {
+            let changed = tokio::select! {
+                changed = tokio::time::timeout(Duration::from_secs(WATCH_BEAT), rx.changed()) => changed,
+                () = share.gone() => return None,
+            };
+            match changed {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return None,
-                Err(_) => return Some((Ok(":\n\n".to_string()), (watch, head, told, false))),
+                Err(_) => return Some((Ok(":\n\n".to_string()), (watch, head, told, false, share))),
             }
         }
     }))
