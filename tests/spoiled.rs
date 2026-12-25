@@ -32,7 +32,8 @@ async fn signed_out_although_spoiled(plain: &[u8], known_secret: bool) {
     let mut phone = AzaApp::create(&node, "iPhone", 6).await.unwrap();
     let mut thief = joined(&mut phone, &node, "Stolen iPhone").await;
     let scopes = [SIGN_IN, READ, WRITE, PUBLISH, RECEIVE];
-    let (_, mac) = Client::with_label("coach.aza.network", &scopes, "https://coach.aza.network/aza", Some("Mac")).unwrap();
+    let (_, mac) =
+        Client::with_label("coach.aza.network", &scopes, "https://coach.aza.network/aza", Some("Mac")).unwrap();
     phone.approve(&mac).await.unwrap();
     phone.upkeep().await.unwrap();
     // The thief fills its room in the log as well.
