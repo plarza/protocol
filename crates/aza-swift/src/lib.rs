@@ -49,6 +49,13 @@ pub enum AzaError {
     /// Reading stopped, because something the person asked for goes first. Read again after it.
     #[error("stopped for something more urgent")]
     Stopped,
+    /// The request was read too long ago to sign: read it again.
+    #[error("this request was read too long ago")]
+    Stale,
+    /// Approved, in effect and on the list, but the app's server didn't take the certificate, so
+    /// nobody has it. Approve again, or revoke it.
+    #[error("approved, but the app didn't get it: {message}")]
+    Undelivered { message: String },
 }
 
 impl From<aza::Error> for AzaError {
@@ -240,6 +247,31 @@ pub struct AzaRequest {
     elsewhere: bool,
     /// Another machine showed it, so the certificate goes to the app's server.
     posts: bool,
+    /// By the wall clock, which goes on while the phone sleeps.
+    read: std::time::SystemTime,
+}
+
+/// How long a request may be looked at before it is signed: as long as an app's server keeps it.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(512);
+
+impl AzaRequest {
+    fn new(request: aza::certificate::Request, elsewhere: bool, posts: bool) -> Arc<Self> {
+        Arc::new(AzaRequest { request, elsewhere, posts, read: std::time::SystemTime::now() })
+    }
+
+    /// A clock set back since counts as too long: nothing is known then.
+    fn fresh_at(&self, now: std::time::SystemTime) -> bool {
+        now.duration_since(self.read).is_ok_and(|d| d <= FRESH)
+    }
+}
+
+#[test]
+fn a_request_read_long_ago_is_not_fresh() {
+    let (_, request) = Client::new("coach.aza.network", &["sign-in"], "https://coach.aza.network/aza").unwrap();
+    let r = AzaRequest::new(request, false, true);
+    let second = std::time::Duration::from_secs(1);
+    assert!(r.fresh_at(r.read) && r.fresh_at(r.read + FRESH));
+    assert!(!r.fresh_at(r.read + FRESH + second) && !r.fresh_at(r.read - second));
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -249,14 +281,14 @@ impl AzaRequest {
     pub fn from_url(url: String) -> R<Arc<Self>> {
         let request = aza::certificate::Request::from_approve_url(&url)?;
         request.validate()?;
-        Ok(Arc::new(AzaRequest { request, elsewhere: false, posts: false }))
+        Ok(AzaRequest::new(request, false, false))
     }
 
     /// From a QR code another machine shows.
     #[uniffi::constructor]
     pub async fn from_qr(qr: String) -> R<Arc<Self>> {
         let asked = AzaApp::asked(&qr).await?;
-        Ok(Arc::new(AzaRequest { request: asked.request, elsewhere: asked.elsewhere, posts: true }))
+        Ok(AzaRequest::new(asked.request, asked.elsewhere, true))
     }
 
     pub fn info(&self) -> ApprovalInfo {
@@ -660,11 +692,18 @@ impl AzaDevice {
     /// another machine nothing, as its app's server has the certificate.
     pub async fn approve(&self, request: Arc<AzaRequest>) -> R<Option<String>> {
         let mut app = self.first().await;
-        if request.posts {
-            app.approve_asked(&request.request).await?;
-            return Ok(None);
+        // After waiting for the lock: what counts is when it's signed.
+        if !request.fresh_at(std::time::SystemTime::now()) {
+            return Err(AzaError::Stale);
         }
         let cert = app.approve(&request.request).await?;
+        if request.posts {
+            drop(app);
+            return match AzaApp::deliver(&request.request, &cert).await {
+                Ok(()) => Ok(None),
+                Err(e) => Err(AzaError::Undelivered { message: e.to_string() }),
+            };
+        }
         Ok(Some(aza::certificate::return_with_certificate(&request.request.return_url, &cert)))
     }
 

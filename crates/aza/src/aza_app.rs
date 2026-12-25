@@ -524,13 +524,16 @@ impl AzaApp {
             // them again. One that is only moved to lacks what makes it the home, and that is sent
             // last (`settle_move`).
             if !lacking.is_empty() && theirs == self.log.home() {
+                // Known before it's sent: stopped or unanswered here, the node may have them and lack
+                // nothing next time.
+                let before = std::mem::replace(&mut self.restored, true);
                 match self.node.post_log(&self.identity, &lacking).await {
-                    Ok(()) => self.restored = true,
+                    Ok(()) => {}
                     Err(e @ Error::Network(_)) => return Err(e),
                     // Some it won't take: whether it took others shows in what it has.
                     Err(_) => {
                         let now = self.node.get_log(&self.identity).await?.len();
-                        self.restored |= now + lacking.len() > self.log.changes().len();
+                        self.restored = before || now + lacking.len() > self.log.changes().len();
                     }
                 }
             }
@@ -1244,8 +1247,18 @@ impl AzaApp {
         };
         self.log.require_readable()?;
         let mut approvals = self.approvals_in(read.as_ref());
-        // A client that asks twice, because its answer got lost, stays one client.
-        approvals.retain(|a| a.certificate.check(&self.log).is_ok() && a.certificate.client != request.client);
+        approvals.retain(|a| a.certificate.check(&self.log).is_ok());
+        // A client's key is public, and its certificate goes on counting whatever is approved after
+        // it. So one that is approved for an app is nobody else's, and an entry makes way only for
+        // one that says all it said: a client asking again because its answer got lost.
+        if approvals.iter().any(|a| a.certificate.client == request.client && a.certificate.app != request.app) {
+            return Err(Error::Refused("this client key is another app's".into()));
+        }
+        approvals.retain(|Approval { certificate: c, .. }| {
+            c.client != request.client
+                || c.enc != request.enc
+                || !c.scopes.iter().all(|s| request.scopes.contains(s))
+        });
         if approvals.len() >= MAX_APPROVALS {
             return Err(Error::Refused("64 approvals are already in effect".into()));
         }
@@ -1324,9 +1337,15 @@ impl AzaApp {
     /// The same for a request already fetched and shown.
     pub async fn approve_asked(&mut self, request: &Request) -> Result<Certificate> {
         let cert = self.approve(request).await?;
-        let post = crate::node::http().post(&request.return_url).header("content-type", "application/cbor");
-        check_qr_status(crate::node::send(post, cert.to_bytes()).await?.status())?;
+        Self::deliver(request, &cert).await?;
         Ok(cert)
+    }
+
+    /// Hands a certificate to the server of the app that asked. It is in effect and on the list of
+    /// approvals before, whatever comes of this.
+    pub async fn deliver(request: &Request, cert: &Certificate) -> Result<()> {
+        let post = crate::node::http().post(&request.return_url).header("content-type", "application/cbor");
+        check_qr_status(crate::node::send(post, cert.to_bytes()).await?.status())
     }
 
     // Profile.

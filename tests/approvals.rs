@@ -57,3 +57,40 @@ async fn approvals_keep_the_label_of_their_request() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_makes_way_only_for_one_that_says_as_much() {
+    let node = aza_tests::node().await;
+    let mut phone = AzaApp::create(&node, "iPhone", 6).await.unwrap();
+    let url = "https://coach.aza.network/aza";
+    let (_, wide) = Client::with_label("coach.aza.network", &[SIGN_IN, READ, WRITE], url, Some("Mac")).unwrap();
+    phone.approve(&wide).await.unwrap();
+
+    // Its key is public. Another app's request with it is refused, and the real one stays listed.
+    let mut thief = wide.clone();
+    (thief.app, thief.return_url) = ("coach.example.com".into(), "https://coach.example.com/aza".into());
+    assert!(matches!(phone.approve(&thief).await, Err(aza::Error::Refused(_))));
+    let apps = |list: &[aza::aza_app::Approval]| {
+        list.iter().map(|a| (a.certificate.app.clone(), a.certificate.scopes.len())).collect::<Vec<_>>()
+    };
+    let coach = |n| ("coach.aza.network".to_string(), n);
+    assert_eq!(apps(&phone.approval_list().await.unwrap()), [coach(3)]);
+
+    // Asking for less doesn't hide that the wider certificate still counts.
+    let mut narrow = wide.clone();
+    narrow.scopes = vec![SIGN_IN.into()];
+    phone.approve(&narrow).await.unwrap();
+    assert_eq!(apps(&phone.approval_list().await.unwrap()), [coach(3), coach(1)]);
+    // Nor does another encryption key.
+    let (_, other) = Client::new("coach.aza.network", &[SIGN_IN, READ, WRITE], url).unwrap();
+    let mut rekeyed = wide.clone();
+    rekeyed.enc = other.enc.clone();
+    phone.approve(&rekeyed).await.unwrap();
+    assert_eq!(phone.approval_list().await.unwrap().len(), 3);
+
+    // The same again takes its own place.
+    phone.approve(&wide).await.unwrap();
+    assert_eq!(phone.approval_list().await.unwrap().len(), 2);
+    phone.revoke_client(&aza::crypto::fingerprint(&wide.client)).await.unwrap();
+    assert!(phone.approval_list().await.unwrap().is_empty());
+}
