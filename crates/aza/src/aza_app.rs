@@ -51,6 +51,8 @@ pub struct Approval {
 }
 
 const CONTACT: &str = "contact";
+/// The profile record a device was using when it signed itself out.
+const PROFILE: &str = "profile";
 
 /// A device's private keys and its device ID.
 #[derive(Clone, Debug)]
@@ -687,6 +689,8 @@ impl AzaApp {
         app.next = c.next;
         app.secrets.extend(c.secrets);
         app.refresh().await?;
+        // Before a device that signed it is removed: `join_here` signs it again.
+        app.profile().await?;
         Ok(app)
     }
 
@@ -699,6 +703,8 @@ impl AzaApp {
         let id = self.add_device_keys(key.public(), enc.public(), label, true).await?;
         self.device = Keys { id, key, enc };
         self.forget_master();
+        // The machine is a device now, whatever comes of this: `upkeep` tries again.
+        let _ = self.take_over_profile().await;
         Ok(())
     }
 
@@ -753,6 +759,7 @@ impl AzaApp {
         let leaving = *device == self.device.id;
         if leaving {
             self.profile().await?;
+            self.leave_profile().await?;
         }
         let (root, endorsement) = self.endorsement_for(device, &endorse).await?;
         let change = self.sign_change(Body::SignOut { device: *device, endorse: root }, false).await?;
@@ -784,13 +791,11 @@ impl AzaApp {
             self.reencrypt_stale().await?;
             self.restored = false;
         }
-        // The profile record readers use now, to sign again should its device leave.
-        self.profile().await?;
         let current: Vec<Hash> = self.log.current_devices().iter().map(|d| d.id).collect();
         if self.known_current.iter().any(|d| !current.contains(d)) {
             self.after_device_ended().await?;
         }
-        self.keep_profile_current().await?;
+        self.take_over_profile().await?;
         self.known_current = current;
         Ok(())
     }
@@ -1255,9 +1260,7 @@ impl AzaApp {
             return Err(Error::Refused("this client key is another app's".into()));
         }
         approvals.retain(|Approval { certificate: c, .. }| {
-            c.client != request.client
-                || c.enc != request.enc
-                || !c.scopes.iter().all(|s| request.scopes.contains(s))
+            c.client != request.client || c.enc != request.enc || !c.scopes.iter().all(|s| request.scopes.contains(s))
         });
         if approvals.len() >= MAX_APPROVALS {
             return Err(Error::Refused("64 approvals are already in effect".into()));
@@ -1364,6 +1367,9 @@ impl AzaApp {
     pub async fn update_profile(&mut self, edit: impl FnOnce(Value) -> Value) -> Result<Profile> {
         self.refresh().await?;
         let records = self.node.get_profile(&self.identity).await?;
+        if profile::choose(&records, &self.log).is_none() {
+            self.recall_profile().await?;
+        }
         let base = profile::choose(&records, &self.log).or(self.known_profile.as_ref());
         let fields = edit(base.map_or_else(|| Value::Map(Vec::new()), |p| p.fields.clone()));
         let version = records
@@ -1402,6 +1408,54 @@ impl AzaApp {
     pub async fn publish_contact(&mut self, publish: bool) -> Result<Profile> {
         let secret = self.contact_secret().await?.secret;
         self.update_profile(|f| if publish { f.with("contact", secret.into()) } else { f.without("contact") }).await
+    }
+
+    /// Notes the profile record readers use now, or finds the last one there was, and signs it again
+    /// if its device is gone.
+    async fn take_over_profile(&mut self) -> Result<()> {
+        if self.profile().await?.is_none() {
+            self.recall_profile().await?;
+        }
+        self.keep_profile_current().await
+    }
+
+    /// Leaves the profile record for whichever device comes next, among the aza app's own items: a
+    /// node drops it with the device that signed it, and there may be no other to sign it again.
+    async fn leave_profile(&mut self) -> Result<()> {
+        let Some(p) = self.known_profile.clone() else { return Ok(()) };
+        let left = Value::Array(vec![p.to_value().clone()]);
+        for _ in 0..4 {
+            let version = match self.read_own(PROFILE).await {
+                Ok(held) => held.map_or(0, |(v, _)| v),
+                Err(e @ Error::Network(_)) => return Err(e),
+                Err(_) => return Ok(()),
+            };
+            match self.write_own(PROFILE, version + 1, &left).await {
+                Err(e @ Error::Network(_)) => return Err(e),
+                // Another device was first with this version.
+                Err(Error::Node { status: 409, .. }) => {}
+                // Signing out goes first, where the node has no room for one.
+                _ => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes up the record a device left when it signed itself out, if this one knows of none. What
+    /// a device that others signed out or removed has left there isn't taken.
+    async fn recall_profile(&mut self) -> Result<()> {
+        if self.known_profile.is_some() {
+            return Ok(());
+        }
+        let Some((_, left)) = self.read_own(PROFILE).await? else { return Ok(()) };
+        let itself = |device: &Hash| {
+            let by = |change: &Hash| self.log.change(change).and_then(|c| c.by);
+            self.log.sign_outs().iter().any(|(change, out)| out == device && by(change) == Some(*device))
+        };
+        let records = left.as_array().unwrap_or_default().iter().filter_map(|v| Profile::from_value(v.clone()).ok());
+        self.known_profile =
+            records.filter(|p| p.signature_valid(&self.log) && itself(&p.by)).max_by_key(|p| p.version);
+        Ok(())
     }
 
     /// If the record readers use was signed by a device that is no longer current, signs it again
