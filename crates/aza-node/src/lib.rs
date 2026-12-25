@@ -930,8 +930,8 @@ fn busy() -> Response {
 async fn handle(State(node): State<Arc<Node>>, request: HttpRequest) -> Response {
     let (method, uri, headers) = (request.method().clone(), request.uri().clone(), request.headers().clone());
     let mut share = node.room.share();
-    let mut pieces = match room::read(request.into_body(), &share).await {
-        Ok(pieces) => pieces,
+    let mut blocks = match room::read(request.into_body(), &share).await {
+        Ok(blocks) => blocks,
         Err(room::Unread::TooLarge) => {
             return (StatusCode::PAYLOAD_TOO_LARGE, "Failed to buffer the request body: length limit exceeded")
                 .into_response();
@@ -953,7 +953,7 @@ async fn handle(State(node): State<Arc<Node>>, request: HttpRequest) -> Response
         auth: headers.get("aza-auth").and_then(|h| h.to_str().ok()).map(str::to_string),
         body: Bytes::new(),
     };
-    let mut large = pieces.iter().map(Bytes::len).sum::<usize>() > LARGE;
+    let mut large = blocks.iter().map(Vec::len).sum::<usize>() > LARGE;
     loop {
         let turns = if large { &node.large } else { &node.small };
         let turn = tokio::select! {
@@ -965,19 +965,19 @@ async fn handle(State(node): State<Arc<Node>>, request: HttpRequest) -> Response
             // Until this is done, whether or not anyone still waits for it.
             let _turn = turn;
             if !large && at.answers_much(&req) {
-                return Err(Box::new((req, pieces, share)));
+                return Err(Box::new((req, blocks, share)));
             }
-            let mut req = req;
+            let (mut req, mut blocks) = (req, blocks);
             // One copy, and only now that it is this request's turn.
-            req.body = if let [one] = pieces.as_slice() { one.clone() } else { pieces.concat().into() };
-            drop(pieces);
+            req.body = if blocks.len() == 1 { blocks.remove(0) } else { blocks.concat() }.into();
+            drop(blocks);
             let answer = encode(at.dispatch(req));
             drop(share);
             Ok(answer)
         });
         let (status, bytes) = match worked.await {
             Ok(Err(back)) => {
-                (req, pieces, share) = *back;
+                (req, blocks, share) = *back;
                 large = true;
                 continue;
             }

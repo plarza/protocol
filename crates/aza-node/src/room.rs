@@ -1,9 +1,9 @@
 //! How much large requests and answers may hold in memory together: the unit is stopped at 1 GiB.
 //!
-//! Nothing here makes anyone wait. Bytes count once they are here, and what is at most `SMALL`
-//! doesn't count: there are only as many of those as connections. When the rest comes to more than
-//! `MOST`, what held the most for the longest is let go, so slow and idle connections make room
-//! for others and not the other way round.
+//! Nothing here makes anyone wait. Bytes count once they are here, and each request counts as
+//! `OPEN` more, for what a connection takes. When all of it comes to more than `MOST`, what held
+//! the most for the longest is let go, so slow and idle connections make room for others and not
+//! the other way round.
 use axum::body::{Body, Bytes};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -17,6 +17,9 @@ pub const MAX_BODY: usize = 16 * 1024 * 1024;
 pub const MAX_VALUES: usize = MAX_BODY / 8;
 const SMALL: usize = 1 << 16;
 const MOST: usize = 192 << 20;
+/// Twelve thousand of these fill the room, which is fewer connections than the node may have
+/// (`nix/module.nix`).
+const OPEN: usize = 1 << 14;
 
 #[derive(Default)]
 pub struct Room(Mutex<Held>);
@@ -52,7 +55,10 @@ impl Room {
         held.next += 1;
         let id = held.next;
         held.shares.insert(id, (0, Instant::now(), gone.clone()));
-        Share { room: self.clone(), id, gone }
+        drop(held);
+        let share = Share { room: self.clone(), id, gone };
+        share.holds(0);
+        share
     }
 }
 
@@ -61,7 +67,7 @@ impl Share {
     /// be this one.
     fn holds(&self, bytes: usize) {
         let mut held = self.room.held();
-        let counted = if bytes <= SMALL { 0 } else { bytes };
+        let counted = OPEN + bytes;
         let Some(share) = held.shares.get_mut(&self.id) else { return };
         let before = std::mem::replace(&mut share.0, counted);
         held.total = held.total - before + counted;
@@ -93,22 +99,36 @@ impl Drop for Share {
     }
 }
 
-/// Reads a body, in the pieces it came in.
-pub async fn read(body: Body, share: &Share) -> Result<Vec<Bytes>, Unread> {
-    let (mut pieces, mut size, mut stream) = (Vec::new(), 0, body.into_data_stream());
+/// Adds what came to blocks of `SMALL` bytes. Copied, not kept as it came: whoever sends a byte at
+/// a time would have each one take a hundred.
+fn add(blocks: &mut Vec<Vec<u8>>, mut piece: &[u8]) {
+    while !piece.is_empty() {
+        if blocks.last().is_none_or(|b| b.len() == SMALL) {
+            blocks.push(Vec::new());
+        }
+        let Some(block) = blocks.last_mut() else { return };
+        let (now, rest) = piece.split_at(piece.len().min(SMALL - block.len()));
+        block.extend_from_slice(now);
+        piece = rest;
+    }
+}
+
+/// Reads a body, in blocks.
+pub async fn read(body: Body, share: &Share) -> Result<Vec<Vec<u8>>, Unread> {
+    let (mut blocks, mut size, mut stream) = (Vec::new(), 0, body.into_data_stream());
     loop {
         let piece = tokio::select! {
             piece = stream.next() => piece,
             () = share.gone() => return Err(Unread::Gone),
         };
-        let Some(piece) = piece else { return Ok(pieces) };
+        let Some(piece) = piece else { return Ok(blocks) };
         let piece = piece.map_err(|_| Unread::Gone)?;
         size += piece.len();
         if size > MAX_BODY {
             return Err(Unread::TooLarge);
         }
         share.holds(size);
-        pieces.push(piece);
+        add(&mut blocks, &piece);
     }
 }
 
@@ -152,4 +172,19 @@ pub fn at_most(bytes: &[u8], max: usize) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_body_in_crumbs_takes_no_more_than_its_size() {
+        let (mut blocks, all) = (Vec::new(), (0..200_000u32).map(|i| i as u8).collect::<Vec<u8>>());
+        for piece in all[..100_000].chunks(1).chain([&all[100_000..]]) {
+            add(&mut blocks, piece);
+        }
+        assert!(blocks.len() == 4 && blocks.concat() == all);
+        assert!(blocks.iter().map(Vec::capacity).sum::<usize>() <= 4 * SMALL);
+    }
 }
