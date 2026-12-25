@@ -60,7 +60,9 @@ impl Place {
         config.db = Some(self.db.to_str().unwrap().into());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(aza_node::serve_until(config, listener, async { drop(stopped.await) }));
-        self.running = Some(Box::new(move || drop(stop.send(()))));
+        self.running = Some(Box::new(move || {
+            let _ = stop.send(());
+        }));
     }
 }
 
