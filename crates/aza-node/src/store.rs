@@ -134,6 +134,38 @@ impl Store {
         Ok(self.one::<i64>("SELECT COUNT(*) FROM changes WHERE identity = ?1", [identity])?.unwrap_or(0) as u64)
     }
 
+    /// Bytes of the identity's changes.
+    pub fn log_size(&self, identity: &Hash) -> Q<u64> {
+        let sql = "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM changes WHERE identity = ?1";
+        Ok(self.one::<i64>(sql, [identity])?.unwrap_or(0) as u64)
+    }
+
+    /// About how many bytes the answer to a `GET` takes from the database.
+    pub fn answer_size(&self, segs: &[&str], since: u64) -> Q<u64> {
+        let id = |i: usize| segs.get(i).and_then(|s| aza::node::parse_hex32(s)).unwrap_or([0; 32]);
+        let sum = "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM";
+        let after = since.min(i64::MAX as u64) as i64;
+        let size: Option<i64> = match segs {
+            [table @ ("sync" | "records"), _, app] => {
+                let sql = format!("{sum} {table} WHERE identity = ?1 AND app = ?2 AND counter > ?3");
+                self.one(&sql, params![id(1), app, after])?
+            }
+            ["inbox", _, inbox, _] => {
+                let sql = format!("{sum} inbox WHERE identity = ?1 AND box = ?2 AND holder = ?3 AND counter > ?4");
+                self.one(&sql, params![id(1), inbox, id(3), after])?
+            }
+            ["blobs", _, _] => self.one("SELECT LENGTH(data) FROM blobs WHERE hash = ?1 LIMIT 1", [id(2)])?,
+            ["log", _] => Some(self.log_size(&id(1))? as i64),
+            ["export", _] => Some(i64::MAX),
+            _ => None,
+        };
+        Ok(size.unwrap_or(0) as u64)
+    }
+
+    pub fn has_change(&self, identity: &Hash, hash: &Hash) -> Q<bool> {
+        Ok(self.one::<i64>("SELECT 1 FROM changes WHERE identity = ?1 AND hash = ?2", [identity, hash])?.is_some())
+    }
+
     pub fn add_change(&self, identity: &Hash, hash: &Hash, data: &[u8]) -> Q<()> {
         self.run(
             "INSERT OR IGNORE INTO changes (identity, hash, data) VALUES (?1, ?2, ?3)",

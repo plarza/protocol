@@ -396,7 +396,10 @@ fn descendants(cs: &Vec<Change>, anc: &Vec<Bits>) -> (desc: Vec<Bits>)
                         lemma_index_fits(c as nat, n as nat);
                     }
                     let ghost old_desc = desc@;
-                    let mut b = desc[x].clone_bits();
+                    // Taken out and put back rather than copied: there are as many of these as pairs
+                    // of a change and its ancestor.
+                    let mut b = Bits::new(0);
+                    desc.set_and_swap(x, &mut b);
                     let _ = b.set(c);
                     desc.set(x, b);
                     proof {

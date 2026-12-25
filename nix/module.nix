@@ -37,6 +37,8 @@ in
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+      # glibc keeps freed memory for each of many threads otherwise.
+      environment.MALLOC_ARENA_MAX = "2";
       serviceConfig = {
         ExecStart = lib.concatStringsSep " " [
           (lib.getExe cfg.package)

@@ -557,5 +557,5 @@ Everything apps and other implementations depend on is in the sections above. Th
 
 - ML-DSA-65 signs hedged, with fresh randomness, as FIPS 204 recommends.
 - A saved client or aza app only leaves the library encrypted with AES-256-GCM under a `StorageKey` (`seal` and `open`). The unencrypted form, for the operating system's keychain, needs the `keychain` feature, which only AzaKit turns on.
-- The node keeps at most 100,000 changes per log, inbox items of at most 1 MiB and 100 MB of them per identity, and 100 MB of other data per identity unless `--quota` says otherwise.
+- The node keeps changes of at most 16 KiB each beside their `prev`, inbox items of at most 1 MiB and 100 MB of them per identity, and 100 MB of other data per identity unless `--quota` says otherwise. Large bodies and answers hold at most 192 MiB together: past that, the one that held the most for the longest is let go (`room.rs`).
 - A new device shows a handle only once its DNS record names the identity, and joins only once the person confirms (`Joined::confirm`).

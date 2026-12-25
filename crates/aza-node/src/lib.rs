@@ -4,11 +4,12 @@
 //!
 //! Each request runs under the one store lock, in one transaction, so what a handler checks is
 //! still true when it writes.
+mod room;
 pub mod store;
 
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::extract::{Request as HttpRequest, State};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use aza::Value;
 use aza::aza_core::access::{Request, Who};
@@ -32,8 +33,17 @@ pub fn now() -> u64 {
 
 /// The largest inbox item a node takes; anyone who knows a tag may post one.
 pub const MAX_INBOX_ITEM: usize = 1 << 20;
+/// How many small requests are worked out at once.
+const SMALL_TURNS: usize = 4;
+/// A body or an answer over this is large.
+const LARGE: usize = 1 << 20;
 /// How many identities' logs the node keeps read in memory.
 const CACHED_LOGS: usize = 1024;
+/// How many bytes of changes those may come to, unless one log alone has more.
+const CACHED_BYTES: u64 = 1 << 27;
+/// The most bytes in a change beside its `prev`: about twice what the largest comes to. `prev` can
+/// be long after a theft, when a repair lists every change nothing follows.
+const MAX_CHANGE: usize = 1 << 14;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -71,8 +81,16 @@ pub struct Node {
     config: Config,
     host: String,
     store: Mutex<Store>,
-    logs: Mutex<HashMap<Hash, (u64, Arc<Identity>)>>,
+    logs: Mutex<HashMap<Hash, CachedLog>>,
+    room: Arc<room::Room>,
+    /// Who is worked out at once, answers included: a few small requests, and one with a large body
+    /// or answer.
+    small: Arc<tokio::sync::Semaphore>,
+    large: Arc<tokio::sync::Semaphore>,
 }
+
+/// How many changes a log has, their bytes, and the log as read.
+type CachedLog = (u64, u64, Arc<Identity>);
 
 /// Why a request failed.
 #[derive(Debug)]
@@ -158,6 +176,9 @@ impl Req {
     }
 
     fn value(&self) -> R<Value> {
+        if !room::at_most(&self.body, room::MAX_VALUES) {
+            return Err(bad("CBOR body"));
+        }
         Value::from_bytes(&self.body).ok_or_else(|| bad("CBOR body"))
     }
 
@@ -182,7 +203,7 @@ fn app_seg(s: &str) -> R<String> {
 }
 
 fn values(rows: Vec<Vec<u8>>) -> Value {
-    Value::Array(rows.iter().filter_map(|r| Value::from_bytes(r)).collect())
+    Value::Array(rows.into_iter().filter_map(|r| Value::from_bytes(&r)).collect())
 }
 
 fn page(rows: Vec<Vec<u8>>, counter: u64) -> Value {
@@ -210,7 +231,10 @@ impl Node {
     pub fn new(config: Config) -> Result<Arc<Node>, String> {
         let host = aza::node::host_of(&config.url).map_err(|e| e.to_string())?;
         let store = Store::open(config.db.as_deref()).map_err(|e| e.to_string())?;
-        Ok(Arc::new(Node { config, host, store: Mutex::new(store), logs: Default::default() }))
+        let (logs, room) = Default::default();
+        let turns = |n| Arc::new(tokio::sync::Semaphore::new(n));
+        let (small, large) = (turns(SMALL_TURNS), turns(1));
+        Ok(Arc::new(Node { config, host, store: Mutex::new(store), logs, room, small, large }))
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -223,19 +247,21 @@ impl Node {
         if count == 0 {
             return Err(Fail::NotFound);
         }
-        if let Some((n, log)) = self.logs.lock().unwrap().get(id)
+        if let Some((n, _, log)) = self.logs.lock().unwrap().get(id)
             && *n == count
         {
             return Ok(log.clone());
         }
         let log = Arc::new(Identity::read(*id, parse_all(s.changes(id)?, Change::from_value))?);
+        let bytes = s.log_size(id)?;
         let mut logs = self.logs.lock().unwrap();
-        if logs.len() >= CACHED_LOGS
-            && let Some(old) = logs.keys().next().copied()
+        // The largest goes first, so nobody's long log pushes out everyone's short ones.
+        while (logs.len() >= CACHED_LOGS || logs.values().map(|l| l.1).sum::<u64>() + bytes > CACHED_BYTES)
+            && let Some(old) = logs.iter().max_by_key(|(_, l)| l.1).map(|(id, _)| *id)
         {
             logs.remove(&old);
         }
-        logs.insert(*id, (count, log.clone()));
+        logs.insert(*id, (count, bytes, log.clone()));
         Ok(log)
     }
 
@@ -337,6 +363,13 @@ impl Node {
             s.commit()?;
         }
         result
+    }
+
+    /// Whether a request has a large answer. One that can't be told is one with an error for one.
+    fn answers_much(&self, req: &Req) -> bool {
+        let segs: Vec<&str> = req.segs.iter().map(String::as_str).collect();
+        let since = req.since().unwrap_or(0);
+        req.method == Method::GET && self.store().answer_size(&segs, since).is_ok_and(|n| n > LARGE as u64)
     }
 
     fn route(&self, s: &Store, req: &Req) -> R<Value> {
@@ -483,6 +516,13 @@ impl Node {
     /// Keeps the uploaded changes with valid signatures; a new identity's work must meet the
     /// admission price.
     fn store_changes(&self, s: &Store, id: &Hash, uploaded: Vec<Change>) -> R<u64> {
+        // Changes it has already are answered without reading the log.
+        if s.change_count(id)? > 0 && uploaded.iter().all(|c| s.has_change(id, &c.hash()).unwrap_or(false)) {
+            return Ok(0);
+        }
+        if uploaded.iter().any(|c| c.to_bytes().len() > MAX_CHANGE + 34 * c.prev.len()) {
+            return Err(Fail::TooLarge("a change is too large".into()));
+        }
         let existing = changes_or_none(self.identity(s, id))?;
         let min = if existing.is_empty() { self.config.min_work } else { aza::work::MIN_WORK };
         let held: HashSet<Hash> = existing.iter().map(Change::hash).collect();
@@ -853,7 +893,7 @@ fn current_profiles(s: &Store, identity: &Identity) -> R<Vec<Profile>> {
     Ok(out)
 }
 
-fn respond(result: R<Value>) -> Response {
+fn encode(result: R<Value>) -> (StatusCode, Vec<u8>) {
     let (status, body) = match result {
         Ok(v) => (StatusCode::OK, v.to_bytes()),
         Err(f) => {
@@ -873,12 +913,33 @@ fn respond(result: R<Value>) -> Response {
             (status, error_body(&msg))
         }
     };
+    (status, body)
+}
+
+fn respond(result: R<Value>) -> Response {
+    let (status, body) = encode(result);
     (status, [("content-type", "application/cbor")], body).into_response()
 }
 
-async fn handle(State(node): State<Arc<Node>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+/// For a request let go to make room for others.
+fn busy() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, [("content-type", "application/cbor")], error_body("busy: try again"))
+        .into_response()
+}
+
+async fn handle(State(node): State<Arc<Node>>, request: HttpRequest) -> Response {
+    let (method, uri, headers) = (request.method().clone(), request.uri().clone(), request.headers().clone());
+    let mut share = node.room.share();
+    let mut pieces = match room::read(request.into_body(), &share).await {
+        Ok(pieces) => pieces,
+        Err(room::Unread::TooLarge) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Failed to buffer the request body: length limit exceeded")
+                .into_response();
+        }
+        Err(room::Unread::Gone) => return busy(),
+    };
     let Some(rest) = uri.path().strip_prefix(aza::node::API) else { return respond(Err(Fail::NotFound)) };
-    let req = Req {
+    let mut req = Req {
         method,
         segs: rest.split('/').map(str::to_string).collect(),
         path: uri.path_and_query().map_or_else(|| uri.path().to_string(), |p| p.as_str().to_string()),
@@ -890,12 +951,42 @@ async fn handle(State(node): State<Arc<Node>>, method: Method, uri: Uri, headers
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         auth: headers.get("aza-auth").and_then(|h| h.to_str().ok()).map(str::to_string),
-        body,
+        body: Bytes::new(),
     };
-    let result = tokio::task::spawn_blocking(move || node.dispatch(req))
-        .await
-        .unwrap_or_else(|e| Err(Fail::Internal(e.to_string())));
-    respond(result)
+    let mut large = pieces.iter().map(Bytes::len).sum::<usize>() > LARGE;
+    loop {
+        let turns = if large { &node.large } else { &node.small };
+        let turn = tokio::select! {
+            turn = turns.clone().acquire_owned() => turn,
+            () = share.gone() => return busy(),
+        };
+        let at = node.clone();
+        let worked = tokio::task::spawn_blocking(move || {
+            // Until this is done, whether or not anyone still waits for it.
+            let _turn = turn;
+            if !large && at.answers_much(&req) {
+                return Err(Box::new((req, pieces, share)));
+            }
+            let mut req = req;
+            // One copy, and only now that it is this request's turn.
+            req.body = if let [one] = pieces.as_slice() { one.clone() } else { pieces.concat().into() };
+            drop(pieces);
+            let answer = encode(at.dispatch(req));
+            drop(share);
+            Ok(answer)
+        });
+        let (status, bytes) = match worked.await {
+            Ok(Err(back)) => {
+                (req, pieces, share) = *back;
+                large = true;
+                continue;
+            }
+            Ok(Ok(answer)) => answer,
+            Err(e) => encode(Err(Fail::Internal(e.to_string()))),
+        };
+        let headers = [("content-type", "application/cbor".to_string()), ("content-length", bytes.len().to_string())];
+        return (status, headers, room::answer(bytes, &node.room)).into_response();
+    }
 }
 
 /// For health checks: 200 while the database answers, 503 otherwise.
@@ -908,11 +999,7 @@ async fn healthz(State(node): State<Arc<Node>>) -> StatusCode {
 
 /// The node's HTTP routes: the node API, and `/healthz` for health checks.
 pub fn router(node: Arc<Node>) -> axum::Router {
-    axum::Router::new()
-        .route("/healthz", axum::routing::get(healthz))
-        .fallback(handle)
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
-        .with_state(node)
+    axum::Router::new().route("/healthz", axum::routing::get(healthz)).fallback(handle).with_state(node)
 }
 
 /// Serves a node on a listener until the process ends.

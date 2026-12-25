@@ -9,5 +9,11 @@ license.workspace = true
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 aza.workspace = true
+futures-util = { version = "0.3.34", default-features = false }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+aza = { workspace = true, features = ["client"] }
+reqwest.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
