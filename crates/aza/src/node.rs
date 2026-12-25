@@ -688,12 +688,6 @@ impl NodeClient {
         Self::page(v, SyncItem::from_value)
     }
 
-    /// Every item as the node holds it, whether or not it is one.
-    pub(crate) async fn get_sync_raw(&self, identity: &Hash, app: &str, signer: &Signer) -> Result<Vec<Value>> {
-        let v = self.get(format!("sync/{}/{}?since=0", hex(identity), app), Some(signer)).await?;
-        Ok(Self::page(v, |i| Ok(i.clone()))?.items)
-    }
-
     pub async fn put_sync(&self, item: &SyncItem, signer: &Signer) -> Result<()> {
         let path = format!("sync/{}/{}/{}", hex(&item.identity), item.app, encode_name(&item.name));
         self.send(reqwest::Method::PUT, path, item.to_value(), Some(signer)).await?;

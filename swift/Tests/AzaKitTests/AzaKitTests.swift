@@ -65,8 +65,6 @@ func startNode() async throws -> (url: String, process: Process) {
     async let news = watch.next()
     _ = try await coach.sync(cursor: page.cursor, append: AzaAppend(n: 2, time: 2, data: Data("rows".utf8)))
     #expect(try await news > seq)
-    let old = try await coach.oldItems()
-    #expect(old.items.isEmpty && old.unreadable.isEmpty)
     #expect(try await coach.snapshot(cursor: page.cursor, base: page.base, parts: [data]))
     #expect(try await coach.sync(cursor: nil, append: nil).snapshot == [data])
 

@@ -102,27 +102,6 @@ pub enum AzaEntry {
     Unreadable { seq: u64 },
 }
 
-/// An app's data from before journals (`aza::client::OldItems`).
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct AzaOldItems {
-    pub items: Vec<AzaOldItem>,
-    pub unreadable: Vec<AzaUnreadableItem>,
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct AzaOldItem {
-    pub name: String,
-    pub version: u64,
-    pub data: Vec<u8>,
-}
-
-/// An item that couldn't be read: its name, if that much could be, and why.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct AzaUnreadableItem {
-    pub name: Option<String>,
-    pub why: String,
-}
-
 /// What a journal holds after a cursor (`aza::journal::Page`). Apply `snapshot`, then `entries`,
 /// and keep `cursor` with what they changed.
 #[derive(Debug, Clone, uniffi::Record)]
@@ -366,18 +345,6 @@ impl AzaClient {
         let records = node.get_profile(&log.id).await?;
         let Some(pic) = aza::profile::choose(&records, &log).and_then(|p| p.picture()) else { return Ok(None) };
         Ok(node.get_blob(&log.id, &pic.hash).await?)
-    }
-
-    /// This app's data from before journals, read once and without writing anything, from today's
-    /// node or a newer one (`aza::client::Client::old_items`).
-    pub async fn old_items(&self) -> R<AzaOldItems> {
-        let old = self.inner.lock().await.old_items().await?;
-        let item = |i: aza::client::OldItem| AzaOldItem { name: i.name, version: i.version, data: i.data };
-        let lost = |(name, why)| AzaUnreadableItem { name, why };
-        Ok(AzaOldItems {
-            items: old.items.into_iter().map(item).collect(),
-            unreadable: old.unreadable.into_iter().map(lost).collect(),
-        })
     }
 
     /// Stores `append`, if given, and reads what follows `cursor`, in one request. No cursor

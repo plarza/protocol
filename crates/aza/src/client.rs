@@ -37,22 +37,6 @@ async fn fetch_from(
     Err(Error::Refused("too many moves between home nodes".into()))
 }
 
-/// An app's items as `Client::old_items` read them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OldItems {
-    pub items: Vec<OldItem>,
-    /// What there is but couldn't be read: its name, if that much could be, and why.
-    pub unreadable: Vec<(Option<String>, String)>,
-}
-
-/// An item as the app stored it before journals.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OldItem {
-    pub name: String,
-    pub version: u64,
-    pub data: Vec<u8>,
-}
-
 /// A message in a client's inbox, decrypted.
 #[derive(Clone, Debug)]
 pub struct Message {
@@ -309,39 +293,6 @@ impl Client {
         let log = Arc::new(log);
         shared.set_log(log.clone(), node);
         Ok(log)
-    }
-
-    /// Every item of this app's data from before journals, the newest version of each. For trying a
-    /// new app beside the one in use: it only ever asks (`GET`), of any version of the node, and
-    /// starts no journal. An item that can't be read is told of, and stops nothing. A certificate
-    /// with `read` alone does, and with that the node takes nothing from this client either.
-    pub async fn old_items(&self) -> Result<OldItems> {
-        if !self.cert()?.has(READ) {
-            return Err(Error::Refused("this client can't read".into()));
-        }
-        self.refresh().await?;
-        let (shared, signer) = (self.shared()?, self.signer()?);
-        let node = shared.node();
-        shared.set_envelopes(node.get_envelopes(&signer.identity, &signer.by, &signer).await?);
-        let mut out = OldItems::default();
-        let mut whole = Vec::new();
-        for v in node.get_sync_raw(&signer.identity, &self.app, &signer).await? {
-            match data::SyncItem::from_value(&v) {
-                Ok(i) if i.identity == signer.identity && i.app == self.app => whole.push(i),
-                Ok(i) => out.unreadable.push((Some(i.name), "it belongs elsewhere".into())),
-                Err(e) => {
-                    let name = v.get("name").and_then(Value::as_text).map(str::to_string);
-                    out.unreadable.push((name, e.to_string()));
-                }
-            }
-        }
-        for i in data::SyncItem::latest(whole) {
-            match shared.app_key(&i.secret).and_then(|key| i.open(&key)) {
-                Ok(data) => out.items.push(OldItem { name: i.name, version: i.version, data }),
-                Err(e) => out.unreadable.push((Some(i.name), e.to_string())),
-            }
-        }
-        Ok(out)
     }
 
     /// Signs a sign-in challenge from the app (check 5 of section 7).

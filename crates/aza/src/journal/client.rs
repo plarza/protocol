@@ -118,7 +118,7 @@ impl Shared {
     }
 
     /// The app key of a data secret, opened from this client's envelopes.
-    pub(crate) fn app_key(&self, secret: &Hash) -> Result<Hash> {
+    fn app_key(&self, secret: &Hash) -> Result<Hash> {
         let mut s = self.state();
         if let Some(k) = s.keys.get(secret) {
             return Ok(*k);
