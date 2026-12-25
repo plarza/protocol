@@ -202,6 +202,17 @@ async fn the_node_is_replaced_and_put_back_and_everyone_goes_on() {
         p.uses_everything(&url, 2, true).await;
     }
 
+    // A copy of all of it is whole, and says so when a chunk is gone.
+    let copy = dir.0.join("copy.db");
+    rusqlite::Connection::open(&place.db).unwrap().execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+    let (from, to) = (dir.0.join("node.db.chunks"), dir.0.join("copy.db.chunks"));
+    assert!(std::process::Command::new("cp").arg("-R").args([&from, &to]).status().unwrap().success());
+    let found = aza_node::check(copy.to_str().unwrap()).unwrap();
+    assert!(found.is_whole() && found.homes == 0, "{found}");
+    assert_eq!((found.accounts, found.snapshots, found.batches, found.chunks), (2, 2, 2, 4));
+    std::fs::remove_dir_all(&to).unwrap();
+    assert_eq!(aza_node::check(copy.to_str().unwrap()).unwrap().lost, 4);
+
     // Back to the released node: all it knows goes on, and the updated app keeps what it wrote.
     place.released().await;
     for p in &mut people {

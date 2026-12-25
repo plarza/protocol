@@ -496,6 +496,19 @@ impl AzaDevice {
         Ok(AzaDevice::wrap(AzaApp::restore(&master_backup, &password, &label).await?))
     }
 
+    /// Opens the master's backup file without adding this machine yet: `devices` shows what is
+    /// there, `remove_device` takes out what the person doesn't know, and `join_here` makes this
+    /// machine a device. For after a theft, when there may be no room for one more.
+    #[uniffi::constructor]
+    pub async fn recover(master_backup: Vec<u8>, password: String) -> R<Arc<Self>> {
+        Ok(AzaDevice::wrap(AzaApp::recover(&master_backup, &password).await?))
+    }
+
+    /// Makes this machine a device after `recover`. Save it then.
+    pub async fn join_here(&self, label: String) -> R<()> {
+        Ok(self.inner.lock().await.join_here(&label).await?)
+    }
+
     pub async fn save(&self) -> Vec<u8> {
         self.inner.lock().await.save_for_keychain()
     }

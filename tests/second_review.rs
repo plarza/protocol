@@ -101,14 +101,15 @@ async fn released(db: Option<&Path>, port: u16) -> (String, tokio::task::JoinHan
 }
 
 fn set_home(a: &AzaApp, to: &str) -> aza::change::Change {
+    let master = aza::backup::open(&a.backup_master("pw").unwrap(), "pw").unwrap();
     Unsigned {
         identity: Some(a.identity),
         prev: a.log().heads(),
         time: now(),
-        by: Some(a.device().id),
+        by: Some(a.log().master().unwrap().id),
         body: Body::SetHome { node: to.into() },
     }
-    .sign(&a.device().key)
+    .sign(&master.key)
 }
 
 fn status<T: std::fmt::Debug>(r: Result<T, Error>) -> u16 {
@@ -575,9 +576,12 @@ async fn the_released_aza_app_moves_a_large_account_here() {
         let item = aza_old::data::SyncItem::seal(a.identity, "timeline.example", &name, 1, secret, &[0; 32], b"x");
         a.node().put_sync(&item, &me).await.unwrap();
     }
-    a.move_home(&to).await.unwrap();
-    let all = a.node().get_sync(&a.identity, "timeline.example", 0, &me).await.unwrap();
-    assert_eq!((a.node().url.as_str(), all.items.len()), (to.as_str(), 1200));
+    // Everything goes over. What makes it the home it signs with a device, and that takes the
+    // master now (the third review, 1): this node refuses it, and the app says so.
+    assert!(a.move_home(&to).await.is_err());
+    let there = aza_old::node::NodeClient::new(&to).unwrap();
+    let all = there.get_sync(&a.identity, "timeline.example", 0, &me).await.unwrap();
+    assert_eq!(all.items.len(), 1200);
 }
 
 /// 11. A node put back from an older copy keeps a file that was dropped then and is needed now.

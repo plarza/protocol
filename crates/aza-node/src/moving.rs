@@ -47,7 +47,19 @@ fn superseded() -> Fail {
 impl Node {
     /// Whether this node isn't the identity's home: its log names another, or it is still arriving.
     pub(super) fn away(&self, s: &Db, identity: &Identity) -> R<bool> {
-        Ok(identity.home().is_some_and(|h| h != self.config.url) || s.arrival(&identity.id)?.is_some())
+        Ok(identity.home().is_some_and(|h| h != self.config.url) || self.arriving(s, identity)?)
+    }
+
+    /// Whether a move to this node goes on. One that began while another node was the home is over
+    /// when the log names this one again by a change that was there before: that move's own
+    /// `set-home` doesn't count any more, and what this node holds is the identity's.
+    pub(super) fn arriving(&self, s: &Db, identity: &Identity) -> R<bool> {
+        let Some(a) = s.arrival(&identity.id)? else { return Ok(false) };
+        let now = identity.home_change().filter(|_| identity.home().is_some_and(|h| h == self.config.url));
+        Ok(match now {
+            Some(now) => a.home == Some(now) || !s.knew(&identity.id, &now, a.known)?,
+            None => true,
+        })
     }
 
     pub(super) fn get_departure(&self, s: &Db, id: &Hash, req: &Req) -> R<Reply> {
@@ -150,7 +162,7 @@ impl Node {
                 self.permit(s, Request::PostImport, req, &log, Scope::default())?;
                 let here = log.home().is_some_and(|h| h == self.config.url);
                 let done = body.home.is_some_and(|h| log.change(&h).is_some());
-                if s.arrival(id)?.is_none() && (here || done) {
+                if !self.arriving(s, &log)? && (here || done) {
                     return Err(Fail::Conflict("this node is the identity's home already".into()));
                 }
                 if self.full(s)? || body.size > self.config.quota {
@@ -158,7 +170,7 @@ impl Node {
                 }
                 self.store_kept(s, id, &kept)?;
                 kept.done()?;
-                s.begin_arrival(id, &body.id, body.counter, now())?;
+                s.begin_arrival(id, &body.id, body.counter, body.home.as_ref(), now())?;
                 Ok(true)
             })?;
             if begun {
@@ -213,12 +225,13 @@ impl Node {
                 let held = s.arrival(id)?.filter(|a| a.id == *arrival).ok_or_else(superseded)?;
                 self.store_kept(s, id, &kept).map_err(undo)?;
                 kept.done().map_err(undo)?;
-                if log.home().is_none_or(|h| h != self.config.url) {
-                    return Err(undo(Fail::Conflict("the log names another home".into())));
+                if log.home().is_none_or(|h| h != self.config.url) || !self.arriving(s, &log)? {
+                    return Err(undo(Fail::Conflict("the log doesn't say that the identity moves here".into())));
                 }
                 if !body.without {
                     let parts = s.part_hashes(id)?;
-                    if parts.len() as u64 != body.parts || digest(&parts) != body.digest {
+                    // Every home has something: nothing at all is no copy of one.
+                    if parts.is_empty() || parts.len() as u64 != body.parts || digest(&parts) != body.digest {
                         return Err(undo(bad("parts")));
                     }
                     self.settle(s, id, parts.len() as u64, held.counter).map_err(undo)?;

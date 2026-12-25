@@ -62,3 +62,4 @@ same answers.old answers.back "going back changed answers" "the old node runs on
 same rows.old rows.back "going back changed rows" "and every row is as it was"
 start "$new"; answers > "$dir/answers.again"; stop
 same answers.old answers.again "going forward again changed answers" "forward again"
+"$new" --check "$db" || { [ -z "$(sqlite3 "$db" "SELECT 1 FROM chunks LIMIT 1")" ] && exit 1; echo "(the chunks are backed up apart)"; }

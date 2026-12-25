@@ -31,7 +31,11 @@
       };
       # The toolchain rust-toolchain.toml names.
       craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.forgeToolchain (p.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml));
-      src = craneLib.cleanCargoSource ./.;
+      src = pkgs.lib.cleanSourceWith {
+        src = ./.;
+        filter = path: type: craneLib.filterCargoSources path type || pkgs.lib.hasSuffix ".bin" path;
+        name = "source";
+      };
       args = {
         pname = "aza-node";
         version = "0.1.0";

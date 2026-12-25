@@ -125,7 +125,7 @@ A **device ID** names one device: the hash of the change that brought it in, its
 | `remove-device` | `device` (device ID), `keep` (change hash, optional), `endorse` (optional) | the master only | removes an ordinary device for good. `device` must be the device ID of an `add-device` change among this change's ancestors. `keep`, if given, must be a change signed by `device` and an ancestor of this change. |
 | `set-master` | `reveal`, `key`, `enc`, `next`, `endorse` (optional) | the next key named by the current master's `next`, revealed in `reveal` | hands the master role to the fresh keys `key` and `enc`, and commits to a new `next`. `key` must not be any `key` or `reveal` among its ancestors. |
 | `set-handle` | `handle` (optional) | any device | sets or clears the handle (section 6) |
-| `set-home` | `node` (URL) | any device | sets the home node (section 11) |
+| `set-home` | `node` (URL) | the master only | sets the home node (section 11) |
 | `revoke-client` | `client` (fingerprint) | any device | revokes a client (section 7) |
 | `new-secret` | `check` | the master only | announces a new data secret (section 9) |
 
@@ -302,7 +302,8 @@ The password is turned into a 256-bit key with [Argon2id](https://en.wikipedia.o
 - `key`: the device's private signing key (section 3),
 - `enc`: the device's private encryption key,
 - `next`: the master's private next key, only in the master's file,
-- `node`: the home node URL.
+- `node`: the home node URL,
+- `secrets`: the data secrets by name, only in the master's file, so the data can be opened even if the node has lost the envelopes. Files made before this don't have it.
 
 A password is required. Only the aza app opens backup files. To use one, you open it in the aza app on a phone or computer; the aza app uses the keys for that session only, for example to add the machine as a new device, and then forgets them.
 
@@ -440,21 +441,25 @@ A **node** is a server that stores change logs, sync data, chunks, envelopes, ce
 
 - What an ordinary device signs counts toward its **owner**. A device is its own owner if the master added it, or if it is among the first 8 devices that ordinary devices add: those have a **seat**, for good. Any other counts toward the owner of the device that added it. An owner has room for 128 changes, and all owners together for 2,048. An owner's first sign-out of each device that counts (section 5.4) has room of its own: 32, and 512 for all. A stolen device can fill its own room and that of the seats still free, about half of what there is for all. The person's other devices keep theirs, as long as the master added them or they have a seat, so they can sign the thief out and go on. The room isn't given back: a device that used it up can sign nothing more until the master adds it again.
 - The master has room for 512 changes, and for 512 more that remove a device, announce a secret or hand the role on, which nobody else can use.
-- A node refuses a `genesis` change that isn't the identity's and a `set-master` that doesn't reveal the next key of a link of the chain, because anyone can sign those with a key of their own. A `set-master` that does reveal one counts toward that link, so competing handoffs still reach the log. It refuses an `add-device` that wouldn't be applied.
-- A repair or a `set-master` is at most 16 KiB beside its `prev`, any other change 8 KiB, and only a repair may name more than 256 changes in `prev`: where there are more heads, an app names those that know its device first. All but repairs fit 32 MiB, more than a thief can fill.
+- A node refuses a `genesis` change that isn't the identity's and a `set-master` that doesn't reveal the next key of a link of the chain, because anyone can sign those with a key of their own. A `set-master` that does reveal one counts toward that link, so competing handoffs still reach the log. It refuses an `add-device` that wouldn't be applied, and a `set-home` that isn't the master's.
+- A repair or a `set-master` is at most 16 KiB beside its `prev`, any other change 8 KiB, and only a repair may name more than 256 changes in `prev`: where there are more heads, an app names those that know its device first. All but repairs fit 32 MiB, more than a thief can fill, repairs as much again, and a handoff goes in whatever there is. No change names more than the log has, and 256.
 
-An identity's **home node** is the node it chose, with a `set-home` change, to hold its change log and everything else the identity stores. During setup the aza app suggests aza's node; any node works. The aza node stores up to 100 MB of items, batches, envelopes, profile records, public records and blobs per identity, and 8 GiB of chunks; other nodes set their own limits. The aza node never counts the change log toward that limit, so an identity can always upload a sign-out or removal, however full its storage is.
+An identity's **home node** is the node it chose, with a `set-home` change, to hold its change log and everything else the identity stores. Only the master signs one: everyone follows it, so with it a stolen device could lead the others, and the master's repair, to a node that isn't there. During setup the aza app suggests aza's node; any node works. The aza node stores up to 100 MB of items, batches, envelopes, profile records, public records and blobs per identity, and 8 GiB of chunks; other nodes set their own limits. The aza node never counts the change log toward that limit, so an identity can always upload a sign-out or removal, however full its storage is.
 
 **Moving.** The home node an identity leaves takes nothing new once it holds the `set-home` naming another, answers whoever writes with 421, and lists all it holds. The one it goes to takes everything first and is the home only then. The aza app:
 
 1. announces the move to the new node (`POST arrivals`) with the change log, how much there is and a random ID. The node says whether it takes it. From now on it knows that this identity is arriving, and answers its clients and strangers with 421, whatever the log says, until the move ends;
-2. signs the `set-home` and uploads it to the old node alone;
+2. signs the `set-home` with the master and uploads it to the old node alone;
 3. copies the chunks, then everything else as one list of rows, a part at a time in order (`GET departures`, `PUT arrivals`). Items, batches and snapshots of an app come in the order they were stored;
 4. ends the move (`POST arrivals/{identity}/{id}`) with the number of parts, a digest of them and the changes the new node lacks, the `set-home` among them. In one transaction the node puts everything in place of whatever it held, or nothing.
 
 The new node gives everything positions of its own, past any the old one gave out, in a new run (section 9). So clients read their journals from the start once, and nothing the old node says about positions, counts or what is whole is believed: a hostile one can only leave something out. The new node takes only rows whose signatures are valid where they count and whose data secret the log announces. The app leaves out the others and whatever the old node lost or damaged, and says what that was. A client that finds something missing stores it again.
 
-Two devices can't mix their copies: announcing a move ends any before it, and a part has to be the next of the current one. If the app is stopped, its devices see that the home the log names is still being moved to, and any of them starts the copy again from step 1, at the latest before it signs a change, so that none is signed that only one of the nodes knows. Until then clients can't write. A device can also take the move back by signing a `set-home` to the old node, or, if that node is gone for good, end the move without it. The old node keeps answering requests for the log for at least one year. Anyone who still has the old address, including clients whose certificate names the old node, sees the latest `set-home` and follows it.
+Two devices can't mix their copies: announcing a move ends any before it, and a part has to be the next of the current one. If the app is stopped, its devices see that the home the log names is still being moved to, and any of them starts the copy again from step 1, at the latest before it signs a change, so that none is signed that only one of the nodes knows. Until then clients can't write. The master can also take the move back by signing a `set-home` to the old node, or, if that node is gone for good, end the move without it. The old node keeps answering requests for the log for at least one year. Anyone who still has the old address, including clients whose certificate names the old node, sees the latest `set-home` and follows it.
+
+A move belongs to the `set-home` it began for. If the log names this node again by a change that was there before, because a handoff or a removal discarded that `set-home`, the move is over and the node is the home with all it held.
+
+**When a home doesn't answer or has forgotten.** Apps and devices that can't reach the home ask the homes before it for a newer log. The aza app sends changes to those as well as to the home. And whoever finds that the home lacks changes they know, because it was put back from a backup, sends them: otherwise a device removed since would be let in again. The aza app then writes the envelopes and tags again.
 
 aza apps from before journals fetch everything in one answer (`GET export`) and upload it as one (`POST import`). Nodes still take that, for identities without journals.
 
@@ -634,6 +639,8 @@ Everything apps and other implementations depend on is in the sections above. Th
 - The node keeps inbox items of at most 1 MiB and 100 MB of them per identity, and 100 MB of other data per identity unless `--quota` says otherwise. Bodies and answers hold at most 128 MiB together, for everyone: past that, what held the most for the longest is let go with 503 (`room.rs`).
 - The largest certificate there can be, with the longest names and every scope, is 7,269 bytes: neither devices nor history make it larger. The node takes 64 KiB in `POST certificates`; an app's server can stop at 8 KiB.
 
+- An own item of the aza app that doesn't open, or isn't what it should be, is written over: any device can store one. Each device keeps a copy of the approvals and contact secrets to do that from.
+
 ### Replacing a running node
 
 A newer node runs on the older one's database: it adds tables beside the old ones and changes no row. Going back is starting the older program again. It doesn't see journals, so apps that have one keep what they write until the newer node is back, and the database refuses items for them meanwhile; everything else goes on.
@@ -641,5 +648,6 @@ A newer node runs on the older one's database: it adds tables beside the old one
 1. Rehearse it on a copy, with last night's dump: `scripts/rehearse-move.sh aza-node.sql <old aza-node> <new aza-node>`. It goes forward, back and forward again, and compares every account's answers and every row.
 2. Copy the database: `sqlite3 aza-node.db ".backup before.db"`.
 3. Replace the program and restart. `/healthz` answers 200 once it is ready.
+`aza-node --check <copy>` reads all of a copy, chunks too, and fails if anything is missing: a backup check.
 4. To go back, put the older program back and restart. The copy from step 2 is only for a damaged disk: what was written since isn't in it.
 - A new device shows a handle only once its DNS record names the identity, and joins only once the person confirms (`Joined::confirm`).

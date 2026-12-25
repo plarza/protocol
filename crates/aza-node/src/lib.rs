@@ -4,6 +4,7 @@
 //!
 //! A request that writes runs alone, in one transaction, so what a handler checks is still true
 //! when it writes. One that only reads runs beside it, on the database as it was at one moment.
+mod check;
 mod chunks;
 mod intake;
 mod journal;
@@ -12,6 +13,8 @@ mod raw;
 mod room;
 pub mod store;
 mod watch;
+
+pub use check::{Found, check};
 
 use axum::extract::State;
 use axum::http::{Method, StatusCode};
@@ -615,7 +618,7 @@ impl Node {
             matches!(request, Request::MoveJournal | Request::PostImport | Request::PutTag | Request::WriteJournal);
         let journal = matches!(request, Request::WriteJournal);
         let device = matches!(p, Some(Principal::Device { .. }));
-        let refused = if s.arrival(&identity.id)?.is_some() {
+        let refused = if self.arriving(s, identity)? {
             !device && !journal
         } else {
             !reads && !(moves && (device || journal)) && self.away(s, identity)?
@@ -804,7 +807,10 @@ impl Node {
             (Method::GET, ["export", id]) => self.get_export(s, &hex_seg(id)?, req),
             (Method::GET, ["departures", id]) => self.get_departure(s, &hex_seg(id)?, req),
             (Method::GET, ["departures", id, after]) => self.get_leaving(s, &hex_seg(id)?, after, req),
-            (Method::GET, ["arrivals", id]) => Ok(Value::from(s.arrival(&hex_seg(id)?)?.is_some()).into()),
+            (Method::GET, ["arrivals", id]) => {
+                let identity = self.identity(s, &hex_seg(id)?)?;
+                Ok(Value::from(self.arriving(s, &identity)?).into())
+            }
             (Method::DELETE, ["arrivals", id]) => self.delete_arrival(s, &hex_seg(id)?, req),
             (Method::GET, ["export", id, app]) => self.get_portion(s, &hex_seg(id)?, &app_seg(app)?, req),
             (Method::POST, ["rewrite", id, app]) => self.post_rewrite(s, &hex_seg(id)?, &app_seg(app)?, req),
@@ -1007,11 +1013,20 @@ impl Node {
             let (hash, data) = (c.hash(), c.to_bytes());
             let repair = log.is_repair(&hash);
             let size = data.len() as u64;
-            // A handoff holds two devices' keys. Only who has a next key signs one that counts.
-            let large = repair || matches!(c.body, Body::SetMaster { .. });
-            let most = if large { MAX_LARGE } else { MAX_CHANGE };
-            let all = if repair { 2 * MAX_LOG } else { MAX_LOG };
-            if data.len() > most + HASH_SIZE * c.prev.len() || !repair && c.prev.len() > MAX_PREV || total + size > all
+            // A handoff holds two devices' keys. Only who has a next key signs one that counts, and
+            // it goes in whatever a stolen master key has filled the log with.
+            let handoff = matches!(c.body, Body::SetMaster { .. });
+            let most = if repair || handoff { MAX_LARGE } else { MAX_CHANGE };
+            let all = match () {
+                _ if handoff => u64::MAX,
+                _ if repair => 2 * MAX_LOG,
+                _ => MAX_LOG,
+            };
+            // More names than there are changes, but for a few this node may not have, only take room.
+            if c.prev.len() > log.changes().len() + MAX_PREV
+                || data.len() > most + HASH_SIZE * c.prev.len()
+                || !repair && !handoff && c.prev.len() > MAX_PREV
+                || total + size > all
             {
                 continue;
             }

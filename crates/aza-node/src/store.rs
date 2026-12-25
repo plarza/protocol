@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS snapshots (journal INTEGER NOT NULL, upto INTEGER NOT
 CREATE TABLE IF NOT EXISTS snapshot_chunks (journal INTEGER NOT NULL, name BLOB NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY(journal, name, upto)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS chunks (journal INTEGER NOT NULL, name BLOB NOT NULL, size INTEGER NOT NULL, file INTEGER NOT NULL, made INTEGER NOT NULL, checked INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(journal, name)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS chunks_by_age ON chunks (made) WHERE file != 1;
-CREATE TABLE IF NOT EXISTS arrivals (identity BLOB PRIMARY KEY, id BLOB NOT NULL, counter INTEGER NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS arrivals (identity BLOB PRIMARY KEY, id BLOB NOT NULL, counter INTEGER NOT NULL, made INTEGER NOT NULL, home BLOB, known INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS parts (identity BLOB NOT NULL, n INTEGER NOT NULL, hash BLOB NOT NULL, data BLOB NOT NULL, PRIMARY KEY(identity, n));
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage (identity BLOB PRIMARY KEY, data INTEGER NOT NULL, parts INTEGER NOT NULL, files INTEGER NOT NULL) WITHOUT ROWID;
@@ -145,6 +145,10 @@ pub struct ArrivalRow {
     pub id: Hash,
     /// The newest position the old home gave out.
     pub counter: u64,
+    /// The `set-home` that starts it, if it was signed already.
+    pub home: Option<Hash>,
+    /// How far the change log went when it began.
+    pub known: i64,
 }
 
 /// The tables whose rows move as they are, in the order they are stored: what each is called in a
@@ -361,6 +365,19 @@ impl Db {
     /// Whether the database answers a query.
     pub fn ping(&self) -> Q<()> {
         self.one::<i64>("SELECT 1", []).map(drop)
+    }
+
+    pub fn is_sound(&self) -> Q<bool> {
+        Ok(self.one::<String>("PRAGMA integrity_check", [])?.as_deref() == Some("ok"))
+    }
+
+    /// How many rows a table has.
+    pub fn count(&self, table: &str) -> Q<u64> {
+        Ok(self.one::<i64>(&format!("SELECT COUNT(*) FROM {table}"), [])?.unwrap_or(0) as u64)
+    }
+
+    pub fn identities(&self) -> Q<Vec<Hash>> {
+        self.rows("SELECT DISTINCT identity FROM changes", [], |r| r.get(0))
     }
 
     /// The bytes the database holds, leaving out free pages that deleted rows left behind.
@@ -786,18 +803,27 @@ impl Db {
     }
 
     pub fn arrival(&self, identity: &Hash) -> Q<Option<ArrivalRow>> {
-        let row = |r: &Row| Ok(ArrivalRow { id: r.get(0)?, counter: r.get::<_, i64>(1)? as u64 });
-        Ok(self.rows("SELECT id, counter FROM arrivals WHERE identity = ?1", [identity], row)?.pop())
+        let row = |r: &Row| {
+            Ok(ArrivalRow { id: r.get(0)?, counter: r.get::<_, i64>(1)? as u64, home: r.get(2)?, known: r.get(3)? })
+        };
+        Ok(self.rows("SELECT id, counter, home, known FROM arrivals WHERE identity = ?1", [identity], row)?.pop())
     }
 
     /// Starts a move here, in place of any before. The chunks that are here already are left for as
     /// long as if they had just come.
-    pub fn begin_arrival(&self, identity: &Hash, id: &Hash, counter: u64, now: u64) -> Q<()> {
+    pub fn begin_arrival(&self, identity: &Hash, id: &Hash, counter: u64, home: Option<&Hash>, now: u64) -> Q<()> {
         self.end_arrival(identity)?;
-        let sql = "INSERT INTO arrivals (identity, id, counter, made) VALUES (?1, ?2, ?3, ?4)";
-        self.run(sql, params![identity, id, counter.min(i64::MAX as u64) as i64, now as i64])?;
+        let sql = "INSERT INTO arrivals (identity, id, counter, made, home, known) VALUES (?1, ?2, ?3, ?4, ?5,
+                     (SELECT COALESCE(MAX(seq), 0) FROM changes WHERE identity = ?1))";
+        self.run(sql, params![identity, id, counter.min(i64::MAX as u64) as i64, now as i64, home])?;
         let sql = "UPDATE chunks SET made = ?2 WHERE journal IN (SELECT id FROM journals WHERE identity = ?1)";
         self.run(sql, params![identity, now as i64]).map(drop)
+    }
+
+    /// Whether a change was in the log when a move began.
+    pub fn knew(&self, identity: &Hash, hash: &Hash, known: i64) -> Q<bool> {
+        let sql = "SELECT 1 FROM changes WHERE identity = ?1 AND hash = ?2 AND seq <= ?3";
+        Ok(self.one::<i64>(sql, params![identity, hash, known])?.is_some())
     }
 
     pub fn end_arrival(&self, identity: &Hash) -> Q<()> {

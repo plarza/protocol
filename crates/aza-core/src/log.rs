@@ -1511,8 +1511,10 @@ fn step_x(cs: &Vec<Change>, f: &Facts, judged: &Vec<bool>, sub: Option<&Bits>, G
             st.applied.set(x, true);
         },
         Body::SetHome => {
-            st.home = Some(x);
-            st.applied.set(x, true);
+            if f.master_change[x] {
+                st.home = Some(x);
+                st.applied.set(x, true);
+            }
         },
         Body::NewSecret => {
             if f.master_change[x] {

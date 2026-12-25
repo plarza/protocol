@@ -1378,6 +1378,11 @@ public protocol AzaDeviceProtocol: AnyObject, Sendable {
     func identity() async  -> String
     
     /**
+     * Makes this machine a device after `recover`. Save it then.
+     */
+    func joinHere(label: String) async throws 
+    
+    /**
      * Opens the master's backup file for this session, to make repairs.
      */
     func openMaster(file: Data, password: String) async throws 
@@ -1502,6 +1507,26 @@ public static func load(saved: Data)throws  -> AzaDevice  {
         FfiConverterData.lower(saved),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Opens the master's backup file without adding this machine yet: `devices` shows what is
+     * there, `remove_device` takes out what the person doesn't know, and `join_here` makes this
+     * machine a device. For after a theft, when there may be no room for one more.
+     */
+public static func recover(masterBackup: Data, password: String)async throws  -> AzaDevice  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_constructor_azadevice_recover(FfiConverterData.lower(masterBackup),FfiConverterString.lower(password)
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_u64,
+            completeFunc: ffi_aza_kit_rust_future_complete_u64,
+            freeFunc: ffi_aza_kit_rust_future_free_u64,
+            liftFunc: FfiConverterTypeAzaDevice_lift,
+            errorHandler: FfiConverterTypeAzaError_lift
+        )
 }
     
     /**
@@ -1789,6 +1814,25 @@ open func identity()async  -> String  {
             liftFunc: FfiConverterString.lift,
             errorHandler: nil
             
+        )
+}
+    
+    /**
+     * Makes this machine a device after `recover`. Save it then.
+     */
+open func joinHere(label: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_aza_kit_fn_method_azadevice_join_here(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(label)
+                )
+            },
+            pollFunc: ffi_aza_kit_rust_future_poll_void,
+            completeFunc: ffi_aza_kit_rust_future_complete_void,
+            freeFunc: ffi_aza_kit_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeAzaError_lift
         )
 }
     
@@ -4064,6 +4108,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_aza_kit_checksum_method_azadevice_identity() != 49134) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_aza_kit_checksum_method_azadevice_join_here() != 47571) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_aza_kit_checksum_method_azadevice_open_master() != 59853) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4131,6 +4178,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_constructor_azadevice_load() != 38184) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_aza_kit_checksum_constructor_azadevice_recover() != 11287) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_aza_kit_checksum_constructor_azadevice_restore() != 27965) {

@@ -187,6 +187,11 @@ pub struct AzaApp {
     known_profile: Option<Profile>,
     /// The image of the picture in the profile this app uses, to upload again if it's missing.
     known_picture: Option<Vec<u8>>,
+    /// The aza app's own items as this device last read or wrote them, with their versions: what
+    /// they are rebuilt from if the node holds an older one, or one that doesn't open.
+    own: BTreeMap<String, (u64, Value)>,
+    /// The node lacked changes this device had: it was put back from an older copy.
+    restored: bool,
     /// The devices that were current when this app last looked, to notice one that stops being
     /// current (`upkeep`).
     known_current: Vec<Hash>,
@@ -206,6 +211,8 @@ impl AzaApp {
             secrets: HashMap::new(),
             known_profile: None,
             known_picture: None,
+            own: BTreeMap::new(),
+            restored: false,
             known_current: Vec::new(),
             moving: false,
         })
@@ -354,6 +361,11 @@ impl AzaApp {
         if let Some(p) = &self.known_picture {
             m.push(("picture", p.clone().into()));
         }
+        let own = |(name, (version, value)): (&String, &(u64, Value))| {
+            Value::map([("name", name.as_str().into()), ("version", (*version).into()), ("value", value.clone())])
+        };
+        m.push(("own", Value::Array(self.own.iter().map(own).collect())));
+        m.push(("restored", self.restored.into()));
         m.push(("current", Value::Array(self.known_current.iter().map(|d| (*d).into()).collect())));
         Value::map(m).to_bytes()
     }
@@ -398,6 +410,13 @@ impl AzaApp {
             Some(p) => Some(Profile::from_value(p.clone())?),
         };
         app.known_picture = v.get("picture").and_then(Value::as_bytes).map(<[u8]>::to_vec);
+        // Not in what older versions saved.
+        for o in v.get("own").and_then(Value::as_array).unwrap_or_default() {
+            let part = |key: &str| o.get(key).ok_or_else(bad);
+            let name = part("name")?.as_text().ok_or_else(bad)?.to_string();
+            app.own.insert(name, (part("version")?.as_u64().ok_or_else(bad)?, part("value")?.clone()));
+        }
+        app.restored = v.get("restored").and_then(Value::as_bool).unwrap_or(false);
         app.known_current = v
             .get("current")
             .and_then(Value::as_array)
@@ -444,17 +463,46 @@ impl AzaApp {
     /// Downloads the newest log from the home node, following any move to another home node.
     pub async fn refresh(&mut self) -> Result<&Identity> {
         for _ in 0..4 {
-            let new = self.node.get_log_if_new(&self.identity, &log_digest(self.log.changes())).await?;
+            let digest = log_digest(self.log.changes());
+            let new = match self.node.get_log_if_new(&self.identity, &digest).await {
+                // It may not be the home any more, or never have been a real one.
+                Err(Error::Network(e)) => {
+                    if self.follow_other_homes().await? {
+                        continue;
+                    } else {
+                        return Err(Error::Network(e));
+                    }
+                }
+                new => new?,
+            };
             let here = Some(self.node.url.clone());
             let mut theirs = self.log.home();
+            let mut lacking = Vec::new();
             if !new.is_empty() {
+                let known: HashSet<Hash> = new.iter().map(Change::hash).collect();
+                lacking = self.log.changes().iter().filter(|c| !known.contains(&c.hash())).cloned().collect();
                 theirs = Identity::read(self.identity, new.iter().cloned())?.home();
                 self.log = Identity::read(self.identity, new.into_iter().chain(self.log.changes().iter().cloned()))?;
+            }
+            // A node put back from an older copy has forgotten changes, a removal perhaps: it gets
+            // them again. One that is only moved to lacks what makes it the home, and that is sent
+            // last (`settle_move`).
+            if !lacking.is_empty() && theirs == self.log.home() {
+                match self.node.post_log(&self.identity, &lacking).await {
+                    Ok(()) => self.restored = true,
+                    Err(e @ Error::Network(_)) => return Err(e),
+                    // Some it won't take: whether it took others shows in what it has.
+                    Err(_) => {
+                        let now = self.node.get_log(&self.identity).await?.len();
+                        self.restored |= now + lacking.len() > self.log.changes().len();
+                    }
+                }
             }
             // The home the log names is one once it says so itself, or it could be here alone that
             // someone put the log.
             self.moving = here.is_some() && self.log.home() == here && {
-                theirs != here || self.log.previous_home().is_some() && self.node.is_arriving(&self.identity).await?
+                theirs != here
+                    || !self.log.other_homes(&self.node.url).is_empty() && self.node.is_arriving(&self.identity).await?
             };
             match self.log.home() {
                 Some(home) if home != self.node.url => self.node = NodeClient::new(&home)?,
@@ -462,6 +510,19 @@ impl AzaApp {
             }
         }
         Ok(&self.log)
+    }
+
+    /// Asks the homes before for a newer log. True if that names another home than now.
+    async fn follow_other_homes(&mut self) -> Result<bool> {
+        for home in self.log.other_homes(&self.node.url) {
+            let Ok(changes) = NodeClient::new(&home)?.get_log(&self.identity).await else { continue };
+            self.log = Identity::read(self.identity, self.log.changes().iter().cloned().chain(changes))?;
+            if let Some(home) = self.log.home().filter(|h| *h != self.node.url) {
+                self.node = NodeClient::new(&home)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Signs and uploads a change, after downloading the newest log so as not to leave out
@@ -493,7 +554,19 @@ impl AzaApp {
 
     async fn upload(&mut self, changes: &[Change]) -> Result<()> {
         self.node.post_log(&self.identity, changes).await?;
+        self.tell_other_homes(changes).await?;
         self.refresh().await?;
+        Ok(())
+    }
+
+    /// Whoever still asks a home before this one learns of a change there, and one that says it took
+    /// a change and didn't can't keep it from everyone.
+    async fn tell_other_homes(&self, changes: &[Change]) -> Result<()> {
+        for home in self.log.other_homes(&self.node.url) {
+            let old = NodeClient::new(&home)?;
+            let told = old.post_log(&self.identity, changes);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), told).await;
+        }
         Ok(())
     }
 
@@ -509,6 +582,7 @@ impl AzaApp {
                 enc: m.enc.clone(),
                 next: self.next.clone(),
                 node: self.node.url.clone(),
+                secrets: self.secrets.iter().map(|(n, s)| (*n, *s)).collect(),
             },
             password,
         )
@@ -524,6 +598,7 @@ impl AzaApp {
                 enc: d.enc.clone(),
                 next: None,
                 node: self.node.url.clone(),
+                secrets: Vec::new(),
             },
             password,
         )
@@ -551,6 +626,15 @@ impl AzaApp {
     /// Opens a master's backup file on a machine with no device, and adds the machine as a new
     /// device; the master's keys are forgotten afterwards.
     pub async fn restore(file: &[u8], password: &str, label: &str) -> Result<AzaApp> {
+        let mut app = AzaApp::recover(file, password).await?;
+        app.join_here(label).await?;
+        Ok(app)
+    }
+
+    /// Opens a master's backup file on a machine with no device, as the master itself: to look at
+    /// the devices and remove any that shouldn't be there, which a thief may have added until no
+    /// more fit. `join_here` then makes this machine a device.
+    pub async fn recover(file: &[u8], password: &str) -> Result<AzaApp> {
         let c = backup::open(file, password)?;
         let node = NodeClient::new(&c.node)?;
         let log = Identity::read(c.identity, node.get_log(&c.identity).await?)?;
@@ -558,22 +642,35 @@ impl AzaApp {
         if master.key != c.key.public() {
             return Err(Error::Refused("that backup file isn't the current master".into()));
         }
-        let mkeys = Keys { id: master.id, key: c.key, enc: c.enc };
-        let mut app = AzaApp::with(c.identity, node, mkeys.clone(), log)?;
-        app.master = Some(mkeys);
+        let keys = Keys { id: master.id, key: c.key, enc: c.enc };
+        let mut app = AzaApp::with(c.identity, node, keys.clone(), log)?;
+        app.master = Some(keys);
         app.next = c.next;
+        app.secrets.extend(c.secrets);
         app.refresh().await?;
-        let key = SigningKey::generate();
-        let enc = EncKey::generate();
-        let id = app.add_device_keys(key.public(), enc.public(), label, true).await?;
-        app.device = Keys { id, key, enc };
-        app.forget_master();
         Ok(app)
+    }
+
+    /// Adds this machine as a device, after `recover`, and forgets the master's keys.
+    pub async fn join_here(&mut self, label: &str) -> Result<()> {
+        if self.master.as_ref().is_none_or(|m| m.id != self.device.id) {
+            return Err(Error::Refused("this machine is a device already".into()));
+        }
+        let (key, enc) = (SigningKey::generate(), EncKey::generate());
+        let id = self.add_device_keys(key.public(), enc.public(), label, true).await?;
+        self.device = Keys { id, key, enc };
+        self.forget_master();
+        Ok(())
     }
 
     // Devices.
 
     async fn add_device_keys(&mut self, key: &[u8], enc: &[u8], label: &str, as_master: bool) -> Result<Hash> {
+        self.refresh_home().await?;
+        // Signed all the same, it would count as soon as there is room, with keys nobody kept.
+        if self.log.current_ordinary_devices().len() as u64 >= aza_core::log::MAX_DEVICES as u64 {
+            return Err(Error::Refused("the identity is at 64 devices: remove one first".into()));
+        }
         let body = Body::AddDevice { key: key.to_vec(), enc: enc.to_vec(), label: label.into() };
         let change = self.sign_change(body, as_master).await?;
         let id = change.hash();
@@ -640,6 +737,14 @@ impl AzaApp {
             return Ok(());
         }
         self.finish_move().await?;
+        if self.restored {
+            // The node has the changes again. Now what went with them: envelopes, tags, and items
+            // under a secret it didn't know was replaced.
+            self.reseal().await?;
+            self.bind_tags().await?;
+            self.reencrypt_stale().await?;
+            self.restored = false;
+        }
         // The profile record readers use now, to sign again should its device leave.
         self.profile().await?;
         let current: Vec<Hash> = self.log.current_devices().iter().map(|d| d.id).collect();
@@ -898,27 +1003,50 @@ impl AzaApp {
 
     // The aza app's own sync data: approvals and contact secrets.
 
+    /// The aza app's own item of a name, a list, with its version. One that doesn't open, which any
+    /// device can store, stops nothing: this device's copy stands in for it. The same copy adds
+    /// what a node put back from an older one has forgotten.
     async fn read_own(&mut self, name: &str) -> Result<Option<(u64, Value)>> {
         let page = self.node.get_sync(&self.identity, AZA_APP, 0, &self.signer()).await?;
-        let Some(item) = SyncItem::latest(page.items).into_iter().find(|i| i.name == name) else { return Ok(None) };
-        let secret = self.data_secret(&item.secret).await?;
-        let plain = item.open(&app_key(&secret, AZA_APP))?;
-        Ok(Some((item.version, Value::from_bytes(&plain).ok_or(Error::Malformed("aza app sync item"))?)))
+        let kept = self.own.get(name).cloned();
+        let Some(item) = SyncItem::latest(page.items).into_iter().find(|i| i.name == name) else {
+            return Ok(kept.map(|(_, value)| (0, value)));
+        };
+        let opened = match self.data_secret(&item.secret).await {
+            Err(e @ (Error::Network(_) | Error::Node { .. })) => return Err(e),
+            Err(_) => None,
+            Ok(secret) => item.open(&app_key(&secret, AZA_APP)).ok().and_then(|p| Value::from_bytes(&p)),
+        };
+        let value = match (opened.filter(|v| v.as_array().is_some()), kept) {
+            (Some(v), Some((version, kept))) if version > item.version => {
+                let mut all = v.as_array().unwrap_or_default().to_vec();
+                all.extend(
+                    kept.as_array()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|k| !all.contains(k))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                Value::Array(all)
+            }
+            (Some(v), _) => {
+                self.own.insert(name.into(), (item.version, v.clone()));
+                v
+            }
+            (None, kept) => kept.map_or(Value::Array(Vec::new()), |(_, v)| v),
+        };
+        Ok(Some((item.version, value)))
     }
 
     async fn write_own(&mut self, name: &str, version: u64, value: &Value) -> Result<()> {
         let current = self.log.current_secret();
         let secret = self.data_secret(&current).await?;
-        let item = SyncItem::seal(
-            self.identity,
-            AZA_APP,
-            name,
-            version,
-            current,
-            &app_key(&secret, AZA_APP),
-            &value.to_bytes(),
-        );
-        self.node.put_sync(&item, &self.signer()).await
+        let key = app_key(&secret, AZA_APP);
+        let item = SyncItem::seal(self.identity, AZA_APP, name, version, current, &key, &value.to_bytes());
+        self.node.put_sync(&item, &self.signer()).await?;
+        self.own.insert(name.into(), (version, value.clone()));
+        Ok(())
     }
 
     /// The certificates in effect, shared by every device through the aza app's sync data.
@@ -930,20 +1058,16 @@ impl AzaApp {
     /// item, a list of `{certificate, label}` (section 7).
     pub async fn approval_list(&mut self) -> Result<Vec<Approval>> {
         let Some((_, v)) = self.read_own(APPROVALS).await? else { return Ok(Vec::new()) };
-        let bad = || Error::Malformed("approvals");
-        v.as_array()
-            .ok_or_else(bad)?
-            .iter()
-            .map(|a| {
-                Ok(Approval {
-                    certificate: Certificate::from_value(a.get("certificate").ok_or_else(bad)?.clone())?,
-                    label: match a.get("label") {
-                        None => None,
-                        Some(l) => Some(l.as_text().ok_or_else(bad)?.to_string()),
-                    },
-                })
+        // What isn't an approval stops none that is.
+        let one = |a: &Value| {
+            Some(Approval {
+                certificate: Certificate::from_value(a.get("certificate")?.clone()).ok()?,
+                label: a.get("label").and_then(Value::as_text).map(str::to_string),
             })
-            .collect()
+        };
+        // This device's older copy may still have one that was revoked since.
+        let all = v.as_array().unwrap_or_default().iter().filter_map(one);
+        Ok(all.filter(|a| !self.log.is_revoked(&a.certificate.client_fp())).collect())
     }
 
     async fn save_approvals(&mut self, approvals: &[Approval]) -> Result<()> {
@@ -1461,13 +1585,14 @@ impl AzaApp {
 
     // Moving.
 
-    /// Moves everything to a new home node. That one says first whether it takes it; then the
+    /// Moves everything to a new home node, which takes the master. That one says first whether it takes it; then the
     /// `set-home` is signed, from which on the old one takes nothing new; then everything is
     /// copied, and put in place whole. Until it is, apps can read but not write. Stopped at any
     /// point, `finish_move` (which `upkeep` calls, on any device) starts the copy again, and
     /// `cancel_move` goes back.
     pub async fn move_home(&mut self, new_node: &str) -> Result<Moved> {
         let target = NodeClient::new(new_node)?;
+        let master = self.master_keys()?.clone();
         self.refresh().await?;
         if self.moving {
             let moved = self.finish_move().await?;
@@ -1481,12 +1606,14 @@ impl AzaApp {
         self.announce(&self.node.clone(), &target).await?;
         let set_home = Unsigned {
             identity: Some(self.identity),
-            prev: self.log.heads_for(&[self.device.id]),
+            prev: self.log.heads_for(&[master.id]),
             time: now(),
-            by: Some(self.device.id),
+            by: Some(master.id),
             body: Body::SetHome { node: target.url.clone() },
         };
-        self.node.post_log(&self.identity, &[set_home.sign(&self.device.key)]).await?;
+        let set_home = [set_home.sign(&master.key)];
+        self.node.post_log(&self.identity, &set_home).await?;
+        self.tell_other_homes(&set_home).await?;
         self.refresh().await?;
         Ok(self.finish_move().await?.unwrap_or_default())
     }
@@ -1536,21 +1663,23 @@ impl AzaApp {
         self.bind_tags().await
     }
 
-    /// Ends an interrupted move by making the home before the home again. It still has everything.
+    /// Ends an interrupted move by making the home before the home again, which takes the master. It
+    /// still has everything.
     pub async fn cancel_move(&mut self) -> Result<()> {
         if !self.moving {
             return Ok(());
         }
+        let master = self.master_keys()?.clone();
         let old = self.log.previous_home().ok_or(Error::NotFound("the home before this one".into()))?;
         let (old, target) = (NodeClient::new(&old)?, self.node.clone());
         let back = Unsigned {
             identity: Some(self.identity),
-            prev: self.log.heads_for(&[self.device.id]),
+            prev: self.log.heads_for(&[master.id]),
             time: now(),
-            by: Some(self.device.id),
+            by: Some(master.id),
             body: Body::SetHome { node: old.url.clone() },
         };
-        old.post_log(&self.identity, &[back.sign(&self.device.key)]).await?;
+        old.post_log(&self.identity, &[back.sign(&master.key)]).await?;
         let _ = target.delete_arrival(&self.identity, &self.signer()).await;
         self.node = old;
         self.refresh().await.map(drop)

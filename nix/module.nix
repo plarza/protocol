@@ -60,7 +60,8 @@ in
           "--file-quota ${toString cfg.fileQuota}"
         ];
         DynamicUser = true;
-        StateDirectory = "aza-node";
+        # The chunks' folder too, so a backup of it always finds one.
+        StateDirectory = [ "aza-node" "aza-node/aza-node.db.chunks" ];
         StateDirectoryMode = "0700";
         ProtectSystem = "strict";
         ProtectHome = true;

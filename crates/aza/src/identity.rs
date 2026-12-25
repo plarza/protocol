@@ -277,6 +277,26 @@ impl Identity {
         }
     }
 
+    /// The change that says so.
+    pub fn home_change(&self) -> Option<Hash> {
+        Some(self.changes[self.reading().home?].hash())
+    }
+
+    /// Every node that was a home, the newest first, but for `node`: any of them may know of a
+    /// change one that doesn't answer can't tell.
+    pub fn other_homes(&self, node: &str) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        for c in self.reading_order().filter(|c| self.is_applied(&c.hash())) {
+            if let Body::SetHome { node } = &c.body {
+                all.retain(|n| n != node);
+                all.push(node.clone());
+            }
+        }
+        all.retain(|n| n != node);
+        all.reverse();
+        all
+    }
+
     /// The name of the current data secret.
     pub fn current_secret(&self) -> Hash {
         self.changes[self.reading().secret].hash()

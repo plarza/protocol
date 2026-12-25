@@ -84,7 +84,7 @@ impl Node {
             None => (Request::ReadJournal, READ),
         };
         let by = self.permit(s, request, req, identity, Self::journal_scope(app, scope))?.by();
-        if s.arrival(id)?.is_some() {
+        if self.arriving(s, identity)? {
             return Err(Fail::Moved);
         }
         let mut j = s.journal(id, app)?;

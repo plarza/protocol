@@ -134,6 +134,7 @@ pub struct Gate {
     pub url: String,
     after: std::sync::Arc<Mutex<Option<(String, String)>>>,
     shut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    serving: tokio::task::JoinHandle<()>,
 }
 
 impl Gate {
@@ -146,8 +147,9 @@ impl Gate {
         let url = format!("http://{}", front.local_addr().unwrap());
         let to = format!("http://{}", back.local_addr().unwrap());
         tokio::spawn(aza_node::serve(Config::new(&url), back));
-        let gate = Gate { url, after: Default::default(), shut: Default::default() };
-        let (after, shut) = (gate.after.clone(), gate.shut.clone());
+        let after = std::sync::Arc::<Mutex<Option<(String, String)>>>::default();
+        let shut = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let gate = (after.clone(), shut.clone());
         let pass = move |request: axum::extract::Request| {
             let (to, after, shut) = (to.clone(), after.clone(), shut.clone());
             async move {
@@ -170,13 +172,18 @@ impl Gate {
             }
         };
         let app = axum::Router::new().fallback(pass);
-        tokio::spawn(async move { axum::serve(front, app).await });
-        gate
+        let serving = tokio::spawn(async move { drop(axum::serve(front, app).await) });
+        Gate { url, after: gate.0, shut: gate.1, serving }
     }
 
     /// Shuts once a request with this method and part of a path has been answered.
     pub fn shut_after(&self, method: &str, path: &str) {
         *self.after.lock().unwrap() = Some((method.into(), path.into()));
+    }
+
+    /// Nothing listens here any more.
+    pub fn die(&self) {
+        self.serving.abort();
     }
 
     pub fn open(&self) {

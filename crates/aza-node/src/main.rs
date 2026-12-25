@@ -3,7 +3,11 @@
 //! ```text
 //! aza-node --url https://node.example [--listen 0.0.0.0:8080] [--db aza-node.db]
 //!          [--min-work 6] [--quota 1000000] [--file-quota <bytes>] [--max-files <bytes>] [--max-total <bytes>]
+//! aza-node --check <copy of a database>
 //! ```
+//!
+//! `--check` reads all of a copy, chunks beside it too, says in numbers what it holds, and fails if
+//! something is missing. It may change the copy: never give it a database in use.
 use aza_node::Config;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -25,10 +29,12 @@ async fn main() -> std::io::Result<()> {
     let mut file_quota = None;
     let mut max_files = None;
     let mut max_total = None;
+    let mut check = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {
             "--url" => url = Some(val()),
+            "--check" => check = Some(val()),
             "--listen" => listen = val(),
             "--db" => db = Some(val()),
             "--min-work" => min_work = Some(val().parse().unwrap_or_else(|_| usage())),
@@ -38,6 +44,11 @@ async fn main() -> std::io::Result<()> {
             "--max-total" => max_total = Some(val().parse().unwrap_or_else(|_| usage())),
             _ => usage(),
         }
+    }
+    if let Some(db) = check {
+        let found = aza_node::check(&db).map_err(std::io::Error::other)?;
+        println!("{found}");
+        std::process::exit(i32::from(!found.is_whole()));
     }
     let mut config = Config::new(&url.unwrap_or_else(|| usage()));
     config.db = db;

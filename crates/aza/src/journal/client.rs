@@ -7,7 +7,7 @@ use crate::identity::Identity;
 use crate::node::{NodeClient, Signer};
 use futures_util::StreamExt;
 use futures_util::stream::{self, TryStreamExt};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -40,6 +40,8 @@ struct State {
     keys: HashMap<Hash, Hash>,
     /// The node's clock less this machine's, in milliseconds, once known.
     offset: Option<i64>,
+    /// Changes the node lacks: it was put back from an older copy.
+    lacking: Vec<Change>,
 }
 
 impl Shared {
@@ -50,7 +52,7 @@ impl Shared {
         certificate: Certificate,
         node: NodeClient,
     ) -> Shared {
-        let state = State { node, log: None, envelopes: None, keys: HashMap::new(), offset: None };
+        let state = State { node, log: None, envelopes: None, keys: HashMap::new(), offset: None, lacking: Vec::new() };
         Shared { app: app.into(), signer, enc, certificate, state: Mutex::new(state), width: AtomicUsize::new(1) }
     }
 
@@ -103,6 +105,9 @@ impl Shared {
         if let Some(changes) = reply.log.take() {
             // With the changes already known, so a node can't take any back.
             let known = self.log().map(|l| l.changes().to_vec()).unwrap_or_default();
+            let theirs: HashSet<Hash> = changes.iter().map(Change::hash).collect();
+            let lacking = known.iter().filter(|c| !theirs.contains(&c.hash())).cloned().collect();
+            self.state().lacking = lacking;
             let log = Arc::new(Identity::read(self.signer.identity, known.into_iter().chain(changes))?);
             let home = log.home();
             let node = match &home {
@@ -397,6 +402,33 @@ impl Journal {
         node.post_journal(self.place(), &request, signer).await
     }
 
+    /// `ask`, or nothing if it is to be asked again: of another home, where the one it was asked of
+    /// doesn't answer and a home before knows of a newer one.
+    async fn ask_or_follow(&self, node: &NodeClient, request: SyncRequest) -> Result<Option<SyncReply>> {
+        match self.ask(node, request).await {
+            Err(Error::Network(e)) => {
+                let Some(log) = self.shared.log() else { return Err(Error::Network(e)) };
+                for home in log.other_homes(&node.url) {
+                    let Ok(changes) = NodeClient::new(&home)?.get_log(&log.id).await else { continue };
+                    let new = Identity::read(log.id, log.changes().iter().cloned().chain(changes))?;
+                    if let Some(home) = new.home().filter(|h| *h != node.url) {
+                        self.shared.set_log(Arc::new(new), NodeClient::new(&home)?);
+                        return Ok(None);
+                    }
+                }
+                Err(Error::Network(e))
+            }
+            reply => reply.map(Some),
+        }
+    }
+
+    /// Gives a node the changes it has forgotten. True if there were any: what it said before
+    /// didn't take them into account.
+    async fn remind(&self, node: &NodeClient) -> bool {
+        let lacking = std::mem::take(&mut self.shared.state().lacking);
+        !lacking.is_empty() && node.post_log(&self.shared.signer.identity, &lacking).await.is_ok()
+    }
+
     /// Sends chunks, as many at once as the connection carries: a slow one would finish none of
     /// several. Those under way when one fails are finished first, so the next try has less to do.
     pub(super) async fn send_all<F: Future<Output = Result<()>>>(&self, mut puts: VecDeque<F>) -> Result<()> {
@@ -428,8 +460,9 @@ impl Journal {
         for _ in 0..TRIES {
             let node = self.shared.node();
             let request = SyncRequest { limit: Some(0), ..self.request(&Cursor::START) };
-            let mut reply = self.ask(&node, request).await?;
-            if !self.shared.absorb(&node, &mut reply)? {
+            let Some(mut reply) = self.ask_or_follow(&node, request).await? else { continue };
+            let moved = self.shared.absorb(&node, &mut reply)?;
+            if !moved && !self.remind(&node).await {
                 return Ok(());
             }
         }
@@ -469,9 +502,9 @@ impl Journal {
             }
             request.older = older;
             let node = self.shared.node();
-            let mut reply = self.ask(&node, request).await?;
+            let Some(mut reply) = self.ask_or_follow(&node, request).await? else { continue };
             let moved = self.shared.absorb(&node, &mut reply)?;
-            if moved || matches!(reply.append, Some(Outcome::Secret | Outcome::Moved)) {
+            if moved || self.remind(&node).await || matches!(reply.append, Some(Outcome::Secret | Outcome::Moved)) {
                 continue;
             }
             match self.page(cursor, reply).await {

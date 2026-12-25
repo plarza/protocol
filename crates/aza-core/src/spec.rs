@@ -343,7 +343,11 @@ pub open spec fn effect(cs: Seq<Change>, ch: ChainSpec, sub: Option<int>, st: St
             st
         },
         Body::SetHandle => St { handle: Some(x), applied: st.applied.update(x, true), ..st },
-        Body::SetHome => St { home: Some(x), applied: st.applied.update(x, true), ..st },
+        Body::SetHome => if master_change(cs, ch, x) {
+            St { home: Some(x), applied: st.applied.update(x, true), ..st }
+        } else {
+            st
+        },
         Body::NewSecret => if master_change(cs, ch, x) {
             St { secret: x, announced: st.announced.update(x, true), applied: st.applied.update(x, true), ..st }
         } else {

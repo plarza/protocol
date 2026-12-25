@@ -26,6 +26,9 @@ pub struct Contents {
     /// The master's next key, in a master's backup file.
     pub next: Option<SigningKey>,
     pub node: String,
+    /// The data secrets a master's file is written with, by name: the node holds them too, but only
+    /// for as long as it holds anything.
+    pub secrets: Vec<(Hash, Hash)>,
 }
 
 impl Contents {
@@ -38,6 +41,11 @@ impl Contents {
         ];
         if let Some(next) = &self.next {
             m.push(("next", next.secret().to_vec().into()));
+        }
+        if !self.secrets.is_empty() {
+            let one =
+                |(name, secret): &(Hash, Hash)| Value::map([("name", (*name).into()), ("secret", (*secret).into())]);
+            m.push(("secrets", Value::Array(self.secrets.iter().map(one).collect())));
         }
         Value::map(m)
     }
@@ -52,6 +60,13 @@ impl Contents {
                 Some(n) => Some(SigningKey::from_bytes(n.as_bytes()?)?),
             },
             node: v.get("node")?.as_text()?.to_string(),
+            secrets: match v.get("secrets") {
+                None => Vec::new(),
+                Some(all) => {
+                    let one = |s: &Value| Some((s.get("name")?.as_hash()?, s.get("secret")?.as_hash()?));
+                    all.as_array()?.iter().map(one).collect::<Option<_>>()?
+                }
+            },
         })
     }
 }

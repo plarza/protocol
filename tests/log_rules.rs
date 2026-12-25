@@ -526,7 +526,7 @@ async fn copies_differing_only_in_signature_are_one_change() {
         prev: lab.heads().await,
         time: now(),
         by: Some(lab.a.0),
-        body: Body::SetHome { node: node.clone() },
+        body: Body::SetHandle { handle: None },
     };
     // ML-DSA signs with fresh randomness, so the two copies' bytes differ.
     let (first, second) = (unsigned.clone().sign(&lab.a.1), unsigned.sign(&lab.a.1));

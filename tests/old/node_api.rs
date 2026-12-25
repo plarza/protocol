@@ -239,7 +239,7 @@ async fn profiles_follow_the_version_rule_and_current_devices() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn moving_home_keeps_everything_and_clients_follow() {
+async fn moving_home_takes_a_newer_app_and_changes_nothing() {
     let old = aza_tests::node().await;
     let new = aza_tests::node().await;
     let mut a = AzaApp::create(&old, "A", 6).await.unwrap();
@@ -250,28 +250,18 @@ async fn moving_home_keeps_everything_and_clients_follow() {
     posts.publish("posts/1", Some("before the move".into())).await.unwrap();
     let mut msgs = client(&mut a, "messenger.example", &[RECEIVE]).await;
     msgs.register().await.unwrap();
-    a.move_home(&new).await.unwrap();
-    assert_eq!(a.log().home().as_deref(), Some(new.as_str()));
-    assert_eq!(a.node().url, new);
-    // Clients whose certificate names the old node follow the latest set-home.
+    // Only the master moves an identity now, and this version signs with a device.
+    assert!(a.move_home(&new).await.is_err());
+    a.refresh().await.unwrap();
+    assert_eq!(a.log().home().as_deref(), Some(old.as_str()));
     assert_eq!(notes.read_all().await.unwrap()[0].data, b"move house");
-    notes.write("todo", 2, b"done").await.unwrap();
-    let new_nc = NodeClient::new(&new).unwrap();
-    assert!(new_nc.get_profile(&a.identity).await.unwrap().iter().any(|p| p.name() == Some("mover")));
+    notes.write("todo", 2, b"stayed").await.unwrap();
     let records = client::read_records(&old, &a.identity, "plarza.com").await.unwrap();
     assert_eq!(records[0].content.as_ref().unwrap().as_text(), Some("before the move"));
-    // The old node keeps answering for the log, including the set-home.
-    let old_log =
-        aza::identity::Identity::read(a.identity, NodeClient::new(&old).unwrap().get_log(&a.identity).await.unwrap())
-            .unwrap();
-    assert_eq!(old_log.home().as_deref(), Some(new.as_str()));
-    // Messages reach the new node: tags were bound again there.
     let c = a.contact_secret().await.unwrap();
     let tag = contact_tag(&c.secret, "messenger.example");
-    client::send_message(&old, &a.identity, &tag, msgs.certificate().unwrap(), b"hello at the new place")
-        .await
-        .unwrap();
-    assert_eq!(msgs.inbox().await.unwrap()[0].plaintext, b"hello at the new place");
+    client::send_message(&old, &a.identity, &tag, msgs.certificate().unwrap(), b"still here").await.unwrap();
+    assert_eq!(msgs.inbox().await.unwrap()[0].plaintext, b"still here");
 }
 
 #[tokio::test(flavor = "multi_thread")]

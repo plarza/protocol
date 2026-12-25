@@ -15,7 +15,7 @@
 //! - A `genesis` change that isn't the identity's, or a `set-master` that doesn't reveal the next
 //!   key of a link, is refused: anyone can sign one with a key of their own. A `set-master` that
 //!   does counts toward that link, so competing handoffs still reach the log.
-//! - An `add-device` that wouldn't be applied is refused.
+//! - An `add-device` that wouldn't be applied is refused, and a `set-home` that isn't the master's.
 use crate::log::*;
 use crate::spec::*;
 use vstd::prelude::*;
@@ -133,7 +133,7 @@ impl Log {
                 Body::RemoveDevice { .. } | Body::NewSecret | Body::SetMaster { .. } | Body::Genesis { .. } => Some(Room::Repair),
                 _ => Some(Room::Master),
             }
-        } else if self.cs[i].body is Genesis || (self.cs[i].body is AddDevice && !self.applied[i]) {
+        } else if self.cs[i].body is Genesis || self.cs[i].body is SetHome || (self.cs[i].body is AddDevice && !self.applied[i]) {
             None
         } else {
             match self.owner_of(kept, i) {
@@ -594,7 +594,7 @@ pub fn admit(cs: &Vec<Change>, links: &Vec<usize>, master_change: &Vec<bool>, ap
             }
         } else {
             let never = match &cs[i].body {
-                Body::Genesis { .. } => true,
+                Body::Genesis { .. } | Body::SetHome => true,
                 Body::AddDevice { .. } => !applied[i],
                 _ => false,
             };
